@@ -1,0 +1,553 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Omarchy Facelock Preview Banner</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background-color: #121216;
+    background-image:
+      radial-gradient(ellipse 1300px 980px at 72% 52%, #26231d 0%, #17171b 54%, #101014 100%);
+    font-family: "Liberation Sans", -apple-system, "Segoe UI", Roboto, sans-serif;
+    color: #f2efe4;
+    position: relative;
+  }
+
+  /* Ambient background layers */
+  .bg-dots {
+    position: absolute;
+    inset: 0;
+    background-image: radial-gradient(rgba(216, 210, 171, 0.115) 1px, transparent 1px);
+    background-size: 28px 28px;
+    z-index: 0;
+  }
+  .bg-sheen {
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(
+      126deg,
+      rgba(216, 210, 171, 0) 16%,
+      rgba(216, 210, 171, 0.055) 43%,
+      rgba(255, 250, 232, 0.03) 48%,
+      rgba(216, 210, 171, 0) 68%
+    );
+    z-index: 0;
+  }
+  .glow {
+    position: absolute;
+    border-radius: 50%;
+    pointer-events: none;
+    z-index: 0;
+  }
+  .glow-tl {
+    width: 980px;
+    height: 980px;
+    left: -320px;
+    top: -330px;
+    background: radial-gradient(circle, rgba(216, 210, 171, 0.20) 0%, rgba(200, 161, 100, 0.06) 38%, rgba(216, 210, 171, 0) 66%);
+  }
+  .glow-stage {
+    width: 1240px;
+    height: 1040px;
+    left: 730px;
+    top: 20px;
+    background: radial-gradient(ellipse, rgba(216, 210, 171, 0.26) 0%, rgba(200, 161, 100, 0.11) 42%, rgba(216, 210, 171, 0) 70%);
+  }
+  .glow-steel {
+    width: 920px;
+    height: 780px;
+    right: -220px;
+    top: -210px;
+    background: radial-gradient(circle, rgba(78, 114, 132, 0.22) 0%, rgba(78, 114, 132, 0) 64%);
+  }
+  .glow-bl {
+    width: 780px;
+    height: 580px;
+    left: 440px;
+    bottom: -240px;
+    background: radial-gradient(circle, rgba(200, 161, 100, 0.11) 0%, rgba(200, 161, 100, 0) 66%);
+  }
+
+  /* Architectural separator between left editorial column and panel showcase */
+  .stage-divider {
+    position: absolute;
+    left: 760px;
+    top: 52px;
+    width: 1px;
+    height: 976px;
+    background: linear-gradient(
+      180deg,
+      rgba(216, 210, 171, 0) 0%,
+      rgba(216, 210, 171, 0.24) 16%,
+      rgba(216, 210, 171, 0.18) 84%,
+      rgba(216, 210, 171, 0) 100%
+    );
+    z-index: 1;
+  }
+
+  /* Left editorial column */
+  .left {
+    position: absolute;
+    left: 56px;
+    top: 54px;
+    width: 676px;
+    z-index: 2;
+  }
+
+  .pills {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 15px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    font-weight: 700;
+    letter-spacing: 1.5px;
+  }
+  .pill-gold {
+    border: 1px solid rgba(216, 210, 171, 0.62);
+    color: #e4dec0;
+    background: rgba(216, 210, 171, 0.13);
+  }
+  .pill-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #d8d2ab;
+    box-shadow: 0 0 9px rgba(216, 210, 171, 0.9);
+  }
+  .pill-ver {
+    border: 1px solid rgba(211, 209, 198, 0.26);
+    color: #d6d3c7;
+    background: rgba(36, 36, 41, 0.78);
+    letter-spacing: 1px;
+  }
+
+  .head-row {
+    display: flex;
+    align-items: center;
+    gap: 22px;
+    margin-top: 32px;
+  }
+  .brand-tile {
+    width: 72px;
+    height: 72px;
+    flex-shrink: 0;
+    border-radius: 17px;
+    border: 1px solid rgba(216, 210, 171, 0.48);
+    background: linear-gradient(145deg, rgba(52, 50, 45, 0.94) 0%, rgba(25, 25, 29, 0.98) 100%);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 250, 232, 0.22),
+      0 12px 30px rgba(0, 0, 0, 0.48),
+      0 0 28px rgba(216, 210, 171, 0.14);
+    display: grid;
+    place-items: center;
+  }
+  h1 {
+    font-size: 52px;
+    font-weight: 700;
+    color: #f8f5eb;
+    letter-spacing: -1.3px;
+    line-height: 1;
+    white-space: nowrap;
+  }
+
+  .subtitle {
+    margin-top: 22px;
+    font-size: 16.4px;
+    line-height: 1.45;
+    letter-spacing: -0.1px;
+    color: #b7b3a6;
+  }
+  .subtitle strong {
+    color: #eae4c8;
+    font-weight: 600;
+  }
+
+  .section-bar {
+    margin-top: 28px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  .section-bar span {
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 2px;
+    color: #9f9b8d;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+  .section-bar .rule {
+    flex: 1;
+    height: 1px;
+    background: linear-gradient(90deg, rgba(216, 210, 171, 0.36) 0%, rgba(216, 210, 171, 0.05) 100%);
+  }
+
+  /* 2x3 Bento Grid of Feature Cards */
+  .bento {
+    margin-top: 22px;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 18px;
+  }
+  .card {
+    position: relative;
+    overflow: hidden;
+    padding: 23px 22px 22px 22px;
+    border-radius: 14px;
+    border: 1px solid rgba(216, 210, 171, 0.20);
+    background: linear-gradient(158deg, rgba(41, 40, 44, 0.86) 0%, rgba(25, 25, 29, 0.91) 100%);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 250, 232, 0.09),
+      0 10px 26px rgba(0, 0, 0, 0.32);
+    display: flex;
+    flex-direction: column;
+    min-height: 196px;
+  }
+  .card::before {
+    content: "";
+    position: absolute;
+    left: 22px;
+    top: 0;
+    width: 44px;
+    height: 2px;
+    border-radius: 0 0 2px 2px;
+    background: rgba(216, 210, 171, 0.50);
+  }
+  .card-featured {
+    border-color: rgba(216, 210, 171, 0.52);
+    background: linear-gradient(155deg, rgba(54, 51, 42, 0.90) 0%, rgba(28, 27, 30, 0.95) 100%);
+    box-shadow:
+      inset 0 1px 0 rgba(216, 210, 171, 0.28),
+      0 12px 30px rgba(0, 0, 0, 0.38),
+      0 0 28px rgba(216, 210, 171, 0.10);
+  }
+  .card-featured::before {
+    left: 0;
+    width: 100%;
+    height: 2px;
+    border-radius: 0;
+    background: linear-gradient(90deg, #d8d2ab 0%, rgba(216, 210, 171, 0.35) 55%, rgba(216, 210, 171, 0.08) 100%);
+  }
+
+  .card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .cicon {
+    width: 44px;
+    height: 44px;
+    border-radius: 11px;
+    border: 1px solid rgba(216, 210, 171, 0.32);
+    background: rgba(216, 210, 171, 0.09);
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+  .card-featured .cicon {
+    border-color: rgba(216, 210, 171, 0.58);
+    background: rgba(216, 210, 171, 0.18);
+  }
+  .tag-muted {
+    padding: 4px 9px;
+    border-radius: 6px;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 1px;
+    background: rgba(216, 210, 171, 0.06);
+    border: 1px solid rgba(216, 210, 171, 0.16);
+    color: #a39f92;
+  }
+  .tag-accent {
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 1px;
+    background: rgba(216, 210, 171, 0.22);
+    border: 1px solid rgba(216, 210, 171, 0.60);
+    color: #f2ecd0;
+  }
+  .card h3 {
+    margin-top: 18px;
+    font-size: 20px;
+    font-weight: 700;
+    color: #f7f4e9;
+    letter-spacing: -0.25px;
+  }
+  .card p {
+    margin-top: 9px;
+    font-size: 15px;
+    line-height: 1.5;
+    color: #b4b0a5;
+  }
+
+  .footer {
+    position: absolute;
+    left: 56px;
+    bottom: 46px;
+    font-size: 14.5px;
+    color: #8c887c;
+    letter-spacing: 0.2px;
+    z-index: 2;
+  }
+
+  /* Right showcase: non-overlapping side-by-side staggered cards at true aspect ratios */
+  /* panel_capture.png: 800x810 (ratio 0.9877) -> 520x527 (ratio 0.9867) */
+  .shot-panel {
+    position: absolute;
+    left: 792px;
+    top: 136px;
+    width: 520px;
+    height: 527px;
+    border-radius: 4px;
+    overflow: hidden;
+    box-shadow:
+      0 0 0 1px rgba(216, 210, 171, 0.24),
+      0 0 64px rgba(216, 210, 171, 0.16),
+      0 28px 80px rgba(0, 0, 0, 0.82);
+    z-index: 2;
+  }
+  .shot-panel img {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  /* tools_capture.png: 800x810 (ratio 0.9877) -> 520x527 (ratio 0.9867) */
+  .shot-tools {
+    position: absolute;
+    left: 1348px;
+    top: 417px;
+    width: 520px;
+    height: 527px;
+    border-radius: 4px;
+    overflow: hidden;
+    box-shadow:
+      0 0 0 1px rgba(216, 210, 171, 0.28),
+      0 0 72px rgba(216, 210, 171, 0.18),
+      0 32px 92px rgba(0, 0, 0, 0.88),
+      0 10px 28px rgba(0, 0, 0, 0.70);
+    z-index: 2;
+  }
+  .shot-tools img {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  /* Editorial floating callout captions in the two diagonal pockets */
+  .shot-caption {
+    position: absolute;
+    z-index: 3;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .cap-panel {
+    left: 792px;
+    top: 696px;
+    width: 520px;
+  }
+  .cap-tools {
+    left: 1348px;
+    top: 280px;
+    width: 520px;
+    align-items: flex-end;
+    text-align: right;
+  }
+  .cap-eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 1.8px;
+    color: #d8d2ab;
+    text-transform: uppercase;
+  }
+  .cap-tick {
+    width: 24px;
+    height: 1px;
+    background: rgba(216, 210, 171, 0.75);
+  }
+  .cap-title {
+    font-size: 19px;
+    font-weight: 700;
+    color: #f2eddc;
+  }
+  .cap-sub {
+    font-size: 14.5px;
+    line-height: 1.5;
+    color: #a8a497;
+  }
+</style>
+</head>
+<body>
+  <div class="bg-dots"></div>
+  <div class="bg-sheen"></div>
+  <div class="glow glow-tl"></div>
+  <div class="glow glow-stage"></div>
+  <div class="glow glow-steel"></div>
+  <div class="glow glow-bl"></div>
+  <div class="stage-divider"></div>
+
+  <div class="left">
+    <div class="pills">
+      <span class="pill pill-gold"><span class="pill-dot"></span>OMARCHY PLUGIN</span>
+      <span class="pill pill-ver">v{{VERSION}}</span>
+    </div>
+
+    <div class="head-row">
+      <div class="brand-tile">
+        <svg width="38" height="38" viewBox="0 0 24 24" fill="none" stroke="#d8d2ab" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 8V6a2 2 0 0 1 2-2h2"></path>
+          <path d="M16 4h2a2 2 0 0 1 2 2v2"></path>
+          <path d="M20 16v2a2 2 0 0 1-2 2h-2"></path>
+          <path d="M8 20H6a2 2 0 0 1-2-2v-2"></path>
+          <circle cx="9.5" cy="10.2" r="0.8" fill="#d8d2ab" stroke="none"></circle>
+          <circle cx="14.5" cy="10.2" r="0.8" fill="#d8d2ab" stroke="none"></circle>
+          <path d="M9.2 14.5c.8.9 1.7 1.3 2.8 1.3s2-.4 2.8-1.3"></path>
+        </svg>
+      </div>
+      <h1>Omarchy Facelock</h1>
+    </div>
+
+    <div class="subtitle">
+      Install, configure, and manage <strong>Facelock</strong> biometric authentication from the <strong>Omarchy</strong> bar.
+    </div>
+
+    <div class="section-bar">
+      <span>Biometric Authentication &amp; Controls</span>
+      <div class="rule"></div>
+    </div>
+
+    <div class="bento">
+      <div class="card">
+        <div class="card-top">
+          <div class="cicon">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#d8d2ab" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3l7 3v5c0 4.8-3 8.5-7 10-4-1.5-7-5.2-7-10V6l7-3z"></path>
+              <polyline points="9.2 12.2 11.2 14.2 15 10.2"></polyline>
+            </svg>
+          </div>
+          <span class="tag-muted">AUR &middot; WIZARD</span>
+        </div>
+        <h3>Guided Install &amp; Setup</h3>
+        <p>Detects facelock via yay/paru and launches the floating setup wizard.</p>
+      </div>
+
+      <div class="card">
+        <div class="card-top">
+          <div class="cicon">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#d8d2ab" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 8V6a2 2 0 0 1 2-2h2"></path>
+              <path d="M16 4h2a2 2 0 0 1 2 2v2"></path>
+              <path d="M20 16v2a2 2 0 0 1-2 2h-2"></path>
+              <path d="M8 20H6a2 2 0 0 1-2-2v-2"></path>
+              <circle cx="12" cy="11" r="2.6"></circle>
+              <path d="M8.5 16.5c.8-1.4 2-2.1 3.5-2.1s2.7.7 3.5 2.1"></path>
+            </svg>
+          </div>
+          <span class="tag-muted">BIOMETRIC</span>
+        </div>
+        <h3>Face Enrollment &amp; Test</h3>
+        <p>Capture face models, verify live matches, and list or clear faces.</p>
+      </div>
+
+      <div class="card">
+        <div class="card-top">
+          <div class="cicon">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#d8d2ab" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path>
+              <circle cx="12" cy="13" r="4"></circle>
+            </svg>
+          </div>
+          <span class="tag-muted">V4L2 &middot; LIVE</span>
+        </div>
+        <h3>Camera &amp; Live Preview</h3>
+        <p>Inspect attached V4L2 cameras and open the real-time detection feed.</p>
+      </div>
+
+      <div class="card card-featured">
+        <div class="card-top">
+          <div class="cicon">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#d8d2ab" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="4" y="11" width="16" height="10" rx="2"></rect>
+              <path d="M8 11V7a4 4 0 0 1 8 0v4"></path>
+              <circle cx="12" cy="16" r="1.2" fill="#d8d2ab" stroke="none"></circle>
+            </svg>
+          </div>
+          <span class="tag-accent">HYPRLOCK &middot; PAM</span>
+        </div>
+        <h3>Lock Screen Integration</h3>
+        <p>Toggle Hyprlock face unlock and Lock Screen Explorer PAM support.</p>
+      </div>
+
+      <div class="card">
+        <div class="card-top">
+          <div class="cicon">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#d8d2ab" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3.5"></circle>
+              <path d="M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12z"></path>
+            </svg>
+          </div>
+          <span class="tag-muted">IR &middot; RGB</span>
+        </div>
+        <h3>IR &amp; Non-IR Camera Mode</h3>
+        <p>Auto-detects IR sensors and configures require_ir safely for RGB webcams.</p>
+      </div>
+
+      <div class="card">
+        <div class="card-top">
+          <div class="cicon">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#d8d2ab" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3"></circle>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+            </svg>
+          </div>
+          <span class="tag-muted">TPM &middot; DAEMON</span>
+        </div>
+        <h3>System &amp; Security Tools</h3>
+        <p>Edit config.toml, restart the daemon, check TPM status, and benchmark.</p>
+      </div>
+    </div>
+  </div>
+
+  <div class="footer">MIT License&nbsp;&nbsp;&bull;&nbsp;&nbsp;Built for Omarchy Linux with Quickshell &amp; Hyprland</div>
+
+  <!-- Live panel captures (non-overlapping, true aspect ratios preserved) -->
+  <div class="shot-panel">
+    <img src="panel_capture.png" alt="Omarchy Facelock Face and Camera tab">
+  </div>
+
+  <div class="shot-caption cap-panel">
+    <span class="cap-eyebrow"><span class="cap-tick"></span>01</span>
+    <span class="cap-title">Face &amp; Camera tab</span>
+    <span class="cap-sub">Setup wizard, face enrollment &amp; testing,<br>live camera preview &amp; daemon status</span>
+  </div>
+
+  <div class="shot-caption cap-tools">
+    <span class="cap-eyebrow">02<span class="cap-tick"></span></span>
+    <span class="cap-title">Tools &amp; System tab</span>
+    <span class="cap-sub">IR camera policy, lock screen PAM,<br>daemon control, TPM &amp; benchmarks</span>
+  </div>
+
+  <div class="shot-tools">
+    <img src="tools_capture.png" alt="Omarchy Facelock Tools and System tab">
+  </div>
+</body>
+</html>

@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Tests the require_ir config reader/editor in scripts/facelock-helper.
+# Run: bash tests/require-ir-test.sh
+set -u
+
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=../scripts/facelock-helper
+source "$HERE/scripts/facelock-helper"
+set +e
+restart_facelock_daemon() { :; }
+
+fail=0
+check() { # desc expected actual
+  if [[ "$2" == "$3" ]]; then
+    echo "ok   - $1"
+  else
+    echo "FAIL - $1 (expected '$2', got '$3')"
+    fail=$((fail + 1))
+  fi
+}
+
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+cfg="$TMP/config.toml"
+export FACELOCK_CONFIG_OVERRIDE="$cfg"
+
+rm -f "$cfg"
+check "missing config defaults to true" "true" "$(get_require_ir)"
+
+printf 'require_ir = false\n' >"$cfg"
+check "top-level false is read" "false" "$(get_require_ir)"
+
+printf '[security]\nrequire_ir=false\n' >"$cfg"
+check "security section without spaces is read" "false" "$(get_require_ir)"
+
+printf '[audit]\nrequire_ir = false\n' >"$cfg"
+check "require_ir outside [security] is ignored" "true" "$(get_require_ir)"
+
+printf '[security]\n# nothing\n[[security]]\nrequire_ir = false\n' >"$cfg"
+check "[[security]] header does not leak security section" "true" "$(get_require_ir)"
+
+printf '[foo.security]\nrequire_ir = false\n' >"$cfg"
+check "[foo.security] is not treated as [security]" "true" "$(get_require_ir)"
+
+rm -f "$cfg"
+do_set_require_ir false
+check "fresh file gets require_ir = false" "false" "$(get_require_ir)"
+if grep -qE '^abort_if_ssh = false$' "$cfg"; then a=present; else a=missing; fi
+check "fresh file gets abort_if_ssh = false" "present" "$a"
+
+do_set_require_ir true
+check "true resets require_ir to default" "true" "$(get_require_ir)"
+if grep -qE '^[#[:space:]]*abort_if_ssh[[:space:]]*=' "$cfg"; then a=present; else a=removed; fi
+check "true removes abort_if_ssh" "removed" "$a"
+
+h1=$(sha256sum "$cfg")
+do_set_require_ir true
+h2=$(sha256sum "$cfg")
+check "setting true twice is a no-op" "$h1" "$h2"
+
+do_set_require_ir false
+check "false again reads false" "false" "$(get_require_ir)"
+
+exit $((fail > 0))

@@ -2,12 +2,16 @@
 
 An [Omarchy](https://omarchy.org) status bar plugin to install, configure, and manage [Facelock](https://github.com/tyvsmith/facelock) biometric face authentication.
 
-![preview](https://github.com/bramvanoploo/omarchy-facelock/blob/main/preview.png?raw=true)
+![Omarchy Facelock Preview](preview.png)
 
 ## Features
 
-- **Installation Check**: Detects whether `facelock-bin` or `facelock` is installed. Offers a one-click button to install via `yay -S facelock-bin`.
-- **Interactive Setup Wizard**: One-click launcher for `facelock setup` inside Omarchy's styled floating presentation terminal.
+The bar icon opens a tabbed panel, fully keyboard navigable (Tab / Enter). All actions run in Omarchy's styled floating presentation terminal so you always see command output.
+
+**Tab 1 - Face & Camera**
+
+- **Installation Check**: Detects whether `facelock-bin` or `facelock` is installed. One-click install via your AUR helper (`yay`/`paru`).
+- **Interactive Setup Wizard**: One-click launcher for `facelock setup`.
 - **Biometric Face Enrollment & Testing**:
   - `facelock enroll`: Capture and train face models.
   - `facelock test`: Test real-time recognition.
@@ -15,17 +19,18 @@ An [Omarchy](https://omarchy.org) status bar plugin to install, configure, and m
 - **Camera & Live Preview**:
   - `facelock preview`: Graphical face detection and recognition preview window.
   - `facelock devices`: List attached V4L2 cameras and IR capability.
-- **Hyprlock & Lock Screen Support**:
-  - Toggle Hyprlock lock screen face unlock integration via `facelock hyprlock enable` / `disable`.
+
+**Tab 2 - Tools & System**
+
+- **Security & Lock Screen**:
+  - One-click toggle for `require_ir` in `/etc/facelock/config.toml` (automatically manages `abort_if_ssh = false` under `[security]` when disabled), with automatic IR camera detection.
   - Add or remove face unlock support for the Lock Screen Explorer plugin (`/etc/pam.d/omarchy-lock-face`).
-- **Hardware & IR Detection**:
-  - Automatic hardware detection for infrared (IR) cameras.
-  - One-click toggle for `require_ir` in `/etc/facelock/config.toml` (automatically manages `abort_if_ssh = false` under `[security]` when disabled).
-- **System & Security Tools**:
-  - Quick access to edit `/etc/facelock/config.toml` in your configured system editor.
+  - Toggle Hyprlock lock screen face unlock integration (`facelock hyprlock enable` / `disable`) - the button only appears when Hyprlock is installed.
+- **System & Diagnostics**:
+  - Edit `/etc/facelock/config.toml` in your configured system editor (restarts the daemon when saved changes are detected).
   - Restart daemon (`facelock daemon restart`).
-  - View detailed system status, TPM status, and run performance benchmarks.
-  - Complete uninstall flow with PAM and face model cleanup.
+  - Detailed system status, TPM status, and performance benchmarks.
+- **Uninstall**: Complete uninstall flow with PAM and face model cleanup, kept separate as a danger-zone action.
 
 ## Non-IR Cameras & Lock Screen Explorer (T2 MacBooks)
 
@@ -55,4 +60,21 @@ omarchy plugin enable bramvanoploo.omarchy-facelock --section right
 ```bash
 omarchy plugin update bramvanoploo.omarchy-facelock --yes
 omarchy plugin remove bramvanoploo.omarchy-facelock --yes
+```
+
+## Development
+
+Run the test suites (helper backend + QML model):
+
+```bash
+bash tests/helper-test.sh      # sandboxed script tests, fake PATH/stubs
+bash tests/require-ir-test.sh
+QT_QPA_PLATFORM=offscreen qmltestrunner -input tests
+```
+
+Regenerate the banner image:
+
+```bash
+./preview/generate-preview.sh --capture   # re-shoot the live panel (Wayland session required)
+./preview/generate-preview.sh             # re-render preview.png (version pill follows manifest.json)
 ```

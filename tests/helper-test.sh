@@ -1,0 +1,421 @@
+#!/usr/bin/env bash
+# Unit/integration tests for scripts/facelock-helper.
+#
+# Everything the helper touches outside itself (sudo, systemctl, pacman,
+# facelock, yay/paru, pkexec, sudoedit, terminal launch, /etc and /var paths)
+# is stubbed through PATH plus the FACELOCK_* path seams. Production behavior
+# is unchanged: every seam defaults to the real path when unset.
+set -u
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HELPER="$HERE/../scripts/facelock-helper"
+
+PASS=0
+FAIL=0
+check() { # check <desc> <condition-cmd...>
+  local desc="$1"
+  shift
+  if "$@" >/dev/null 2>&1; then
+    printf 'ok   - %s\n' "$desc"
+    PASS=$((PASS + 1))
+  else
+    printf 'FAIL - %s\n' "$desc"
+    FAIL=$((FAIL + 1))
+  fi
+}
+
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+
+BIN=$T/bin
+mkdir -p "$BIN" "$T/pam" "$T/data/enrolled" "$T/sysplugins" "$T/state"
+export HOME=$T/home
+mkdir -p "$HOME/.config/omarchy"
+
+# Minimal PATH: stubs + only the coreutils the helper needs, so real system
+# binaries (yay, paru, sudo, systemctl, pacman, facelock, hyprctl...) can
+# never leak in even when a stub is removed mid-test.
+mkdir -p "$T/minbin"
+for c in bash env awk sed grep cat rm mv ln touch chmod mkdir rmdir mktemp \
+         tee sha256sum stat sleep timeout setsid cut basename dirname realpath jq head wc; do
+  src=$(command -v "$c") || { printf 'missing coreutil: %s\n' "$c" >&2; exit 1; }
+  ln -s "$src" "$T/minbin/$c"
+done
+
+export CALLS=$T/calls TERMS=$T/terms
+: > "$CALLS"
+: > "$TERMS"
+export FACELOCK_PAM_DIR=$T/pam
+export FACELOCK_DATA_DIR=$T/data
+export FACELOCK_SYSTEM_PLUGIN_DIR=$T/sysplugins
+export FACELOCK_STATE_DIR=$T/state
+export FACELOCK_CONFIG_OVERRIDE=$T/config.toml
+export FACELOCK_BIN=$T/no-facelock-here
+unset HYPRLAND_INSTANCE_SIGNATURE SUDO_USER
+export PATH="$BIN:$T/minbin"
+
+stub() { # stub <name> <<'EOF' ... body ... EOF
+  cat > "$BIN/$1"
+  chmod +x "$BIN/$1"
+}
+
+stub sudo <<'EOF'
+#!/usr/bin/env bash
+echo "sudo $*" >> "$CALLS"
+exec "$@"
+EOF
+
+stub systemctl <<'EOF'
+#!/usr/bin/env bash
+echo "systemctl $*" >> "$CALLS"
+case "$*" in
+  is-active*)  exit "${ACTIVE_RC:-3}" ;;
+  is-enabled*) exit "${ENABLED_RC:-3}" ;;
+  *) exit 0 ;;
+esac
+EOF
+
+stub pacman <<'EOF'
+#!/usr/bin/env bash
+echo "pacman $*" >> "$CALLS"
+found=0
+for a in "$@"; do
+  [[ "$a" == -* ]] && continue
+  [[ " ${PKG_LIST:-} " == *" $a "* ]] && { echo "$a 1.0.0-1"; found=1; }
+done
+exit $((1 - found))
+EOF
+
+stub facelock <<'EOF'
+#!/usr/bin/env bash
+echo "facelock $*" >> "$CALLS"
+case "$1" in
+  --version) echo "facelock 1.8.1" ;;
+  is-enrolled) [[ -n "${ENROLLED_OUT-}" ]] && printf '%s\n' "$ENROLLED_OUT" ;;
+  hyprlock)
+    case "${2:-}" in
+      status)
+        if [[ "${HYPRLOCK_STATE:-enabled}" == enabled ]]; then
+          echo "Facelock hyprlock integration: enabled"
+        else
+          echo "Facelock hyprlock integration: disabled"
+        fi ;;
+    esac ;;
+  pam) [[ -n "${PAM_REMOVE_FAIL:-}" ]] && exit 1 ;;
+esac
+exit 0
+EOF
+
+stub yay <<'EOF'
+#!/usr/bin/env bash
+echo "yay $*" >> "$CALLS"
+exit "${AUR_RC:-0}"
+EOF
+
+stub paru <<'EOF'
+#!/usr/bin/env bash
+echo "paru $*" >> "$CALLS"
+exit "${AUR_RC:-0}"
+EOF
+
+stub pkexec <<'EOF'
+#!/usr/bin/env bash
+echo "pkexec $*" >> "$CALLS"
+exec "$@"
+EOF
+
+stub omarchy <<'EOF'
+#!/usr/bin/env bash
+echo "omarchy $*" >> "$CALLS"
+EOF
+
+stub omarchy-shell <<'EOF'
+#!/usr/bin/env bash
+echo '[{"id":"io.github.sirjul1337.lock-explorer","enabled":true}]'
+EOF
+
+stub omarchy-restart-gum <<'EOF'
+#!/usr/bin/env bash
+true
+EOF
+
+stub gum <<'EOF'
+#!/usr/bin/env bash
+echo "gum $*" >> "$CALLS"
+exit "${GUM_EXIT:-0}"
+EOF
+
+stub uwsm-app <<'EOF'
+#!/usr/bin/env bash
+[[ "${1:-}" == "--" ]] && shift
+exec "$@"
+EOF
+
+stub xdg-terminal-exec <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "${@: -1}" >> "$TERMS"
+EOF
+
+stub sudoedit <<'EOF'
+#!/usr/bin/env bash
+echo "sudoedit $*" >> "$CALLS"
+if [[ -n "${EDITOR_TOUCHS_FILE:-}" ]]; then
+  printf '# tuned\n' >> "${@: -1}"
+fi
+EOF
+
+stub fakeeditor <<'EOF'
+#!/usr/bin/env bash
+echo "fakeeditor $*" >> "$CALLS"
+EOF
+
+# Default stubbed world: installed, enrolled, daemon active, IR cached.
+export PKG_LIST=facelock-bin
+export ACTIVE_RC=0
+export ENROLLED_OUT='{"enrolled": true, "models": 2, "updated": "2024-01-01T00:00:00Z"}'
+mkdir -p "$FACELOCK_STATE_DIR"
+echo 1 > "$FACELOCK_STATE_DIR/ir_camera_cache"
+echo 0 > "$FACELOCK_STATE_DIR/ir_camera_cache"   # deterministic hasIrCamera
+echo 1 > "$FACELOCK_STATE_DIR/ir_camera_cache"
+cat > "$FACELOCK_CONFIG_OVERRIDE" <<'EOF'
+[security]
+# require_ir = true
+# abort_if_ssh = true
+EOF
+
+run() { bash "$HELPER" "$@"; }
+
+# ---------- check_installed / status: not installed ----------
+mv "$BIN/facelock" "$T/facelock.off"
+out=$(run status)
+check "status: not installed -> installed false, package empty" \
+  jq -e '.installed == false and .version == "" and .package == ""' <<<"$out"
+mv "$T/facelock.off" "$BIN/facelock"
+
+# ---------- status: full installed contract ----------
+touch "$FACELOCK_PAM_DIR/omarchy-lock-face"
+mkdir -p "$FACELOCK_SYSTEM_PLUGIN_DIR/io.github.sirjul1337.lock-explorer"
+touch "$FACELOCK_STATE_DIR/dismiss_lock_explorer_pam"
+out=$(run status)
+check "status: valid JSON" jq -e . <<<"$out"
+check "status: installed + package + version" \
+  jq -e '.installed == true and .package == "facelock-bin" and .version == "1.8.1"' <<<"$out"
+check "status: enrollment fields" \
+  jq -e '.configured == true and .enrolled == true and .modelCount == 2 and .lastUpdated == "2024-01-01T00:00:00Z"' <<<"$out"
+check "status: daemon + hyprlock + requireIr" \
+  jq -e '.daemonRunning == true and .hyprlockIntegrated == true and .requireIr == true' <<<"$out"
+check "status: ir camera + lock explorer + pam + dismissed" \
+  jq -e '.hasIrCamera == true and .lockExplorerInstalled == true and .lockExplorerEnabled == true and .lockFacePamExists == true and .lockExplorerDismissed == true' <<<"$out"
+
+# ---------- status: hyprlock binary presence ----------
+check "status: hyprlockInstalled false when hyprlock not on PATH" \
+  jq -e '.hyprlockInstalled == false' <<<"$out"
+touch "$BIN/hyprlock" && chmod +x "$BIN/hyprlock"
+out=$(run status)
+check "status: hyprlockInstalled true when hyprlock on PATH" \
+  jq -e '.hyprlockInstalled == true' <<<"$out"
+rm "$BIN/hyprlock"
+
+# ---------- status variants ----------
+out=$(ACTIVE_RC=3 run status)
+check "status: daemon inactive" jq -e '.daemonRunning == false' <<<"$out"
+
+out=$(HYPRLOCK_STATE=disabled run status)
+check "status: hyprlock disabled via facelock" jq -e '.hyprlockIntegrated == false' <<<"$out"
+echo 'auth sufficient pam_facelock.so' > "$FACELOCK_PAM_DIR/hyprlock"
+out=$(HYPRLOCK_STATE=disabled run status)
+check "status: hyprlock fallback greps PAM file" jq -e '.hyprlockIntegrated == true' <<<"$out"
+rm "$FACELOCK_PAM_DIR/hyprlock"
+
+echo 0 > "$FACELOCK_STATE_DIR/ir_camera_cache"
+out=$(run status)
+check "status: cached no-IR is respected" jq -e '.hasIrCamera == false' <<<"$out"
+echo 1 > "$FACELOCK_STATE_DIR/ir_camera_cache"
+
+jq -n '{"disabledPlugins":["io.github.sirjul1337.lock-explorer"]}' > "$HOME/.config/omarchy/shell.json"
+out=$(run status)
+check "status: lock explorer disabled via shell.json" \
+  jq -e '.lockExplorerInstalled == true and .lockExplorerEnabled == false' <<<"$out"
+rm "$HOME/.config/omarchy/shell.json"
+
+PKG_LIST=facelock out=$(run status)
+check "status: package name facelock" jq -e '.package == "facelock"' <<<"$out"
+PKG_LIST=facelock-git out=$(run status)
+check "status: package name facelock-git" jq -e '.package == "facelock-git"' <<<"$out"
+
+rm -f "$FACELOCK_CONFIG_OVERRIDE"
+ENROLLED_OUT= out=$(run status)
+check "status: installed but not configured" \
+  jq -e '.installed == true and .configured == false and .enrolled == false' <<<"$out"
+cat > "$FACELOCK_CONFIG_OVERRIDE" <<'EOF'
+[security]
+# require_ir = true
+# abort_if_ssh = true
+EOF
+
+# ---------- has_ir_camera caching ----------
+rm -f "$FACELOCK_STATE_DIR/ir_camera_cache"
+out=$(run status)
+live=$(jq -r .hasIrCamera <<<"$out")
+check "has_ir_camera_cached: live probe result is written to the cache file" \
+  test "$(cat "$FACELOCK_STATE_DIR/ir_camera_cache" 2>/dev/null)" = "$([[ $live == true ]] && echo 1 || echo 0)"
+
+# ---------- launch_terminal wrappers ----------
+run hyprlock-toggle; sleep 0.4
+check "hyprlock-toggle: enabled -> queues disable" grep -q 'facelock hyprlock disable' "$TERMS"
+: > "$TERMS"
+HYPRLOCK_STATE=disabled run hyprlock-toggle; sleep 0.4
+check "hyprlock-toggle: disabled -> queues enable" grep -q 'facelock hyprlock enable' "$TERMS"
+
+: > "$TERMS"
+run enroll "Two Faces"; sleep 0.4
+check "enroll: label is shell-quoted into the terminal command" grep -q 'facelock enroll -l Two\\ Faces' "$TERMS"
+: > "$TERMS"
+run enroll; sleep 0.4
+check "enroll: no label -> plain enroll" grep -q 'sudo facelock enroll;' "$TERMS"
+: > "$TERMS"
+run clear; sleep 0.4
+check "clear: queues sudo facelock clear -y" grep -q 'sudo facelock clear -y' "$TERMS"
+: > "$TERMS"
+run run tpm; sleep 0.4
+check "run tpm: queues sudo facelock tpm status" grep -q 'sudo facelock tpm status' "$TERMS"
+
+run remove >/dev/null 2>&1
+check "remove: missing id rejected" test $? -ne 0
+run remove 'bad id!' >/dev/null 2>&1
+check "remove: invalid id rejected" test $? -ne 0
+: > "$TERMS"
+run remove model-7; sleep 0.4
+check "remove: valid id queued" grep -q 'sudo facelock remove model-7 -y' "$TERMS"
+
+run run bogus 2>/dev/null
+check "run: unknown subcommand exits nonzero" test $? -ne 0
+
+run frobnicate 2>/dev/null
+check "unknown top-level command exits nonzero" test $? -ne 0
+
+# ---------- dismiss lock explorer ----------
+rm -f "$FACELOCK_STATE_DIR/dismiss_lock_explorer_pam"
+run dismiss-lock-explorer-pam
+check "dismiss-lock-explorer-pam creates state file" test -f "$FACELOCK_STATE_DIR/dismiss_lock_explorer_pam"
+
+# ---------- require_ir toggle round trip (pkexec path) ----------
+run require-ir-toggle
+check "require-ir-toggle: default -> require_ir = false" grep -qE '^require_ir = false$' "$FACELOCK_CONFIG_OVERRIDE"
+check "require-ir-toggle: default -> abort_if_ssh = false" grep -qE '^abort_if_ssh = false$' "$FACELOCK_CONFIG_OVERRIDE"
+check "require-ir-toggle: daemon restart issued" grep -q 'systemctl restart facelock-daemon.service' "$CALLS"
+
+run require-ir-toggle
+check "require-ir-toggle: back to default comments require_ir" grep -qE '^# require_ir = true$' "$FACELOCK_CONFIG_OVERRIDE"
+check "require-ir-toggle: back to default drops abort_if_ssh" bash -c "! grep -q 'abort_if_ssh' '$FACELOCK_CONFIG_OVERRIDE'"
+
+run set-require-ir maybe 2>/dev/null
+check "set-require-ir: invalid value rejected" test $? -ne 0
+
+FACELOCK_CONFIG_OVERRIDE=$T/fresh.toml run do-set-require-ir false
+check "do-set-require-ir: creates config from scratch" \
+  bash -c "grep -q 'require_ir = false' '$T/fresh.toml' && grep -q 'abort_if_ssh = false' '$T/fresh.toml'"
+
+# ---------- install lock face PAM ----------
+rm -f "$FACELOCK_PAM_DIR/omarchy-lock-face"
+ln -s /etc/passwd "$FACELOCK_PAM_DIR/omarchy-lock-face"
+run do-install-lock-face-pam 2>/dev/null
+check "install-lock-face-pam: symlink target refused" test $? -ne 0
+check "install-lock-face-pam: symlink untouched" test -L "$FACELOCK_PAM_DIR/omarchy-lock-face"
+rm "$FACELOCK_PAM_DIR/omarchy-lock-face"
+
+ACTIVE_RC=3 run do-install-lock-face-pam
+check "install-lock-face-pam: writes PAM file" \
+  bash -c "grep -q pam_facelock.so '$FACELOCK_PAM_DIR/omarchy-lock-face' && grep -q pam_deny.so '$FACELOCK_PAM_DIR/omarchy-lock-face'"
+check "install-lock-face-pam: enables daemon when inactive" \
+  grep -q 'systemctl enable --now facelock-daemon.service' "$CALLS"
+
+run do-remove-lock-face-pam
+check "remove-lock-face-pam: deletes file" test ! -e "$FACELOCK_PAM_DIR/omarchy-lock-face"
+run do-remove-lock-face-pam
+check "remove-lock-face-pam: missing file is not an error" test $? -eq 0
+
+# ---------- do_install ----------
+# Sourced so has_ir_camera can be stubbed deterministically (no real probes).
+run_ir_install() { # <ir-answer 0/1> -> runs do_install in a sourced shell
+  bash -c "
+    HELPER='$HELPER'
+    source \"\$HELPER\"
+    has_ir_camera() { [[ '$1' == 1 ]]; }
+    do_install
+  "
+}
+: > "$CALLS"
+out=$(AUR_RC=0 run_ir_install 1)
+check "do_install: happy path succeeds" test $? -eq 0
+check "do_install: AUR install has no --noconfirm" bash -c "grep -q 'yay -S facelock-bin' '$CALLS' && ! grep -q -- '--noconfirm' '$CALLS'"
+check "do_install: runs facelock setup" grep -q 'facelock setup' "$CALLS"
+check "do_install: restarts the shell afterwards" grep -q 'omarchy restart shell' "$CALLS"
+
+out=$(AUR_RC=1 run_ir_install 1 2>&1)
+check "do_install: AUR failure -> nonzero exit" test $? -ne 0
+
+mv "$BIN/yay" "$T/yay.off"
+out=$(run_ir_install 1 2>&1)
+check "do_install: falls back to paru" grep -q 'paru -S facelock-bin' "$CALLS"
+mv "$T/yay.off" "$BIN/yay"
+
+mv "$BIN/yay" "$T/yay.off" && mv "$BIN/paru" "$T/paru.off"
+run_ir_install 1 2>/dev/null
+check "do_install: no AUR helper -> nonzero exit" test $? -ne 0
+mv "$T/yay.off" "$BIN/yay" && mv "$T/paru.off" "$BIN/paru"
+
+# no IR + user cancels the warning -> setup aborts
+out=$(GUM_EXIT=1 run_ir_install 0 2>&1)
+check "do_install: no IR camera + cancel -> setup fails" test $? -ne 0
+check "do_install: no IR + cancel keeps require_ir enabled" \
+  bash -c "grep -q '# require_ir = true' '$FACELOCK_CONFIG_OVERRIDE' && ! grep -qE '^require_ir = false' '$FACELOCK_CONFIG_OVERRIDE'"
+
+# no IR + user accepts -> require_ir=false applied, setup proceeds
+: > "$CALLS"
+out=$(GUM_EXIT=0 run_ir_install 0 2>&1)
+check "do_install: no IR + accept succeeds" test $? -eq 0
+check "do_install: no IR + accept writes require_ir = false" \
+  grep -qE '^require_ir = false' "$FACELOCK_CONFIG_OVERRIDE"
+
+# ---------- do_edit_config ----------
+EDITOR=fakeeditor EDITOR_TOUCHS_FILE=1 run do-edit-config
+check "edit-config: modified file restarts the daemon" \
+  grep -q 'systemctl restart facelock-daemon.service' "$CALLS"
+check "edit-config: edits saved back (chmod after)" grep -q '# tuned' "$FACELOCK_CONFIG_OVERRIDE"
+
+out=$(EDITOR=fakeeditor run do-edit-config)
+check "edit-config: unmodified file reports no changes" grep -q 'No changes were made' <<<"$out"
+
+ln -sf /etc/passwd "$T/sneaky.toml"
+FACELOCK_CONFIG_OVERRIDE=$T/sneaky.toml run do-edit-config 2>/dev/null
+check "edit-config: symlinked config refused" test $? -ne 0
+
+# ---------- do_uninstall ----------
+PKG_LIST=facelock-bin
+# Failure gate: pam removal fails -> package must NOT be removed.
+printf 'auth sufficient pam_facelock.so\n' > "$FACELOCK_PAM_DIR/login"
+printf 'auth sufficient pam_facelock.so\n' > "$FACELOCK_PAM_DIR/hibernate"
+touch "$FACELOCK_PAM_DIR/omarchy-lock-face"
+: > "$CALLS"
+PAM_REMOVE_FAIL=1 run do-uninstall 2>&1 | grep -q "Refusing to uninstall"
+check "do-uninstall: PAM removal failure blocks package removal" test $? -eq 0
+check "do-uninstall: no pacman -Rns after PAM failure" bash -c "! grep -q 'pacman -Rns' '$CALLS'"
+
+# Success path.
+: > "$CALLS"
+mkdir -p "$FACELOCK_DATA_DIR/enrolled"
+touch "$FACELOCK_DATA_DIR/facelock.db" "$FACELOCK_STATE_DIR/ir_camera_cache" "$FACELOCK_STATE_DIR/dismiss_lock_explorer_pam"
+out=$(run do-uninstall)
+check "do-uninstall: succeeds when PAM cleans up" test $? -eq 0
+check "do-uninstall: removes omarchy-lock-face PAM file" test ! -e "$FACELOCK_PAM_DIR/omarchy-lock-face"
+check "do-uninstall: pam remove per referencing service" \
+  bash -c "grep -q 'facelock pam remove --service login' '$CALLS' && grep -q 'facelock pam remove --service hibernate' '$CALLS'"
+check "do-uninstall: clears models, disables hyprlock + daemon" \
+  bash -c "grep -q 'facelock clear' '$CALLS' && grep -q 'facelock hyprlock disable' '$CALLS' && grep -q 'systemctl disable --now facelock-daemon.service' '$CALLS'"
+check "do-uninstall: pacman -Rns the found package" grep -q 'pacman -Rns --noconfirm facelock-bin' "$CALLS"
+check "do-uninstall: wipes data dir and user state" \
+  bash -c "test ! -d '$FACELOCK_DATA_DIR/enrolled' && test ! -f '$FACELOCK_DATA_DIR/facelock.db' && test ! -f '$FACELOCK_STATE_DIR/ir_camera_cache' && test ! -f '$FACELOCK_STATE_DIR/dismiss_lock_explorer_pam'"
+
+printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
+exit $((FAIL > 0))
