@@ -2,6 +2,8 @@
 set -eo pipefail
 
 HELPER_PATH=$(realpath "$0" 2>/dev/null || readlink -f "$0" 2>/dev/null || echo "$0")
+HELPER_DIR=$(dirname "$HELPER_PATH")
+SET_IR_HELPER="${FACELOCK_SET_IR_HELPER:-/usr/local/libexec/omarchy-facelock-set-ir}"
 
 # Path seams for tests/helper-test.sh; unset in production so behavior is
 # identical. Exported because sudo'd/pkexec'd re-invocations need them too.
@@ -486,7 +488,10 @@ do_uninstall() {
   sudo rm -rf "$FACELOCK_DATA_DIR/enrolled" "$FACELOCK_DATA_DIR/facelock.db"* 2>/dev/null || true
   echo "✓ Enrolled faces data removed."
 
-  # 7. Clean up user state
+  # 7. Remove root-owned IR helper if installed
+  sudo rm -f "$SET_IR_HELPER" 2>/dev/null || true
+
+  # 8. Clean up user state
   rm -f "$DISMISS_PAM_FILE" "$IR_CACHE_FILE" 2>/dev/null || true
 
   echo ""
@@ -612,7 +617,7 @@ do_set_require_ir() {
   if [[ ! -f "$cfg" ]]; then
     $sudo_cmd mkdir -p "$(dirname "$cfg")"
     if [[ "$new_val" == "false" ]]; then
-      printf '[security]\nrequire_ir = false\nabort_if_ssh = false\n' | $sudo_cmd tee "$cfg" >/dev/null
+      printf '[security]\nrequire_ir = false\n' | $sudo_cmd tee "$cfg" >/dev/null
     else
       printf '[security]\n# require_ir = true\n' | $sudo_cmd tee "$cfg" >/dev/null
     fi
@@ -622,33 +627,18 @@ do_set_require_ir() {
   fi
 
   if [[ "$new_val" == "true" ]]; then
-    # Reset require_ir back to default
+    # Reset require_ir back to default; preserve all other policies (e.g. abort_if_ssh).
     if grep -qE '^[[:space:]]*require_ir[[:space:]]*=' "$cfg"; then
       $sudo_cmd sed -i -E "s/^[[:space:]]*require_ir[[:space:]]*=.*/# require_ir = true/" "$cfg"
     fi
-    # Remove abort_if_ssh and its value from configuration file
-    if grep -qE '^[#[:space:]]*abort_if_ssh[[:space:]]*=' "$cfg"; then
-      $sudo_cmd sed -i -E "/^[#[:space:]]*abort_if_ssh[[:space:]]*=/d" "$cfg"
-    fi
   else
-    # Set require_ir = false
+    # Set require_ir = false; preserve all other policies (e.g. abort_if_ssh).
     if grep -qE '^[#[:space:]]*require_ir[[:space:]]*=' "$cfg"; then
       $sudo_cmd sed -i -E "s/^[#[:space:]]*require_ir[[:space:]]*=.*/require_ir = false/" "$cfg"
     elif grep -qE '^\[security\]' "$cfg"; then
       $sudo_cmd sed -i -E "/^\[security\]/a require_ir = false" "$cfg"
     else
       printf '\n[security]\nrequire_ir = false\n' | $sudo_cmd tee -a "$cfg" >/dev/null
-    fi
-
-    # Set or add abort_if_ssh = false in [security] section
-    if grep -qE '^[#[:space:]]*abort_if_ssh[[:space:]]*=' "$cfg"; then
-      $sudo_cmd sed -i -E "s/^[#[:space:]]*abort_if_ssh[[:space:]]*=.*/abort_if_ssh = false/" "$cfg"
-    elif grep -qE '^[[:space:]]*require_ir[[:space:]]*=' "$cfg"; then
-      $sudo_cmd sed -i -E "/^[[:space:]]*require_ir[[:space:]]*=/a abort_if_ssh = false" "$cfg"
-    elif grep -qE '^\[security\]' "$cfg"; then
-      $sudo_cmd sed -i -E "/^\[security\]/a abort_if_ssh = false" "$cfg"
-    else
-      printf 'abort_if_ssh = false\n' | $sudo_cmd tee -a "$cfg" >/dev/null
     fi
   fi
 
@@ -743,6 +733,7 @@ do_setup() {
 
   echo "=== Launching Facelock Setup Wizard ==="
   echo ""
+  install_set_ir_helper 2>/dev/null || true
   sudo facelock setup
 }
 
@@ -805,6 +796,29 @@ cmd_hyprlock_toggle() {
   fi
 }
 
+is_valid_set_ir_helper() {
+  [[ -f "$SET_IR_HELPER" && ! -L "$SET_IR_HELPER" && -x "$SET_IR_HELPER" ]] || return 1
+  if [[ -z "${FACELOCK_SET_IR_HELPER:-}" ]]; then
+    local owner mode
+    owner=$(stat -c %u "$SET_IR_HELPER" 2>/dev/null || echo "")
+    mode=$(stat -c %a "$SET_IR_HELPER" 2>/dev/null || echo "")
+    [[ "$owner" == "0" ]] || return 1
+    # Must not be group- or world-writable (022)
+    (( (8#${mode:-777} & 8#022) == 0 )) || return 1
+  fi
+  return 0
+}
+
+install_set_ir_helper() {
+  local src="$HELPER_DIR/facelock-set-ir"
+  [[ -f "$src" ]] || return 1
+  if [[ $EUID -eq 0 ]]; then
+    install -D -o root -g root -m 0755 "$src" "$SET_IR_HELPER"
+  else
+    sudo install -D -o root -g root -m 0755 "$src" "$SET_IR_HELPER"
+  fi
+}
+
 cmd_set_require_ir() {
   local new_val="${1:-true}"
   if [[ "$new_val" != "true" && "$new_val" != "false" ]]; then
@@ -812,20 +826,9 @@ cmd_set_require_ir() {
     return 1
   fi
 
-  local cfg="$CONFIG_FILE"
-
-  # Don't change require_ir to true if already true/default and abort_if_ssh is not present
-  if [[ "$new_val" == "true" ]]; then
-    if [[ ! -f "$cfg" ]] || (! grep -qE '^[[:space:]]*require_ir[[:space:]]*=[[:space:]]*false' "$cfg" && ! grep -qE '^[#[:space:]]*abort_if_ssh[[:space:]]*=' "$cfg"); then
-      return 0
-    fi
-  fi
-
-  # Don't change require_ir to false if already false and abort_if_ssh is already false
-  if [[ "$new_val" == "false" && -f "$cfg" ]]; then
-    if grep -qE '^[[:space:]]*require_ir[[:space:]]*=[[:space:]]*false' "$cfg" && grep -qE '^[[:space:]]*abort_if_ssh[[:space:]]*=[[:space:]]*false' "$cfg"; then
-      return 0
-    fi
+  # No-op if require_ir is already at the requested effective value.
+  if [[ "$(get_require_ir)" == "$new_val" ]]; then
+    return 0
   fi
 
   # Apply directly if running as root
@@ -834,15 +837,22 @@ cmd_set_require_ir() {
     return $?
   fi
 
-  # Desktop polkit agent prompt via pkexec
-  if command -v pkexec >/dev/null 2>&1; then
-    if pkexec bash -c "$(declare -f do_set_require_ir restart_facelock_daemon); do_set_require_ir \"\$1\"" bash "$new_val" 2>/dev/null; then
-      return 0
+  if is_valid_set_ir_helper; then
+    # Desktop polkit agent prompt via pkexec using only the root-owned helper
+    if command -v pkexec >/dev/null 2>&1; then
+      if pkexec "$SET_IR_HELPER" "$new_val" 2>/dev/null; then
+        return 0
+      fi
     fi
+
+    # Terminal presentation fallback using only the root-owned helper
+    launch_terminal "echo 'Updating require_ir in /etc/facelock/config.toml...'; sudo '$SET_IR_HELPER' $new_val && echo '✓ require_ir set to $new_val' && sleep 1"
+    return 0
   fi
 
-  # Terminal presentation fallback
-  launch_terminal "echo 'Updating require_ir in /etc/facelock/config.toml...'; sudo bash '$HELPER_PATH' do-set-require-ir $new_val && echo '✓ require_ir set to $new_val' && sleep 1"
+  # Root-owned helper is not yet installed (e.g. plugin upgraded without re-running setup).
+  # Install it explicitly in the terminal and run it.
+  launch_terminal "echo 'Installing root-owned IR helper and updating require_ir...'; sudo install -D -o root -g root -m 0755 '$HELPER_DIR/facelock-set-ir' '$SET_IR_HELPER' && sudo '$SET_IR_HELPER' $new_val && echo '✓ require_ir set to $new_val' && sleep 1"
 }
 
 cmd_require_ir_toggle() {

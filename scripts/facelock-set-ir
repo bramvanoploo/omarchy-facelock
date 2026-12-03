@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -eo pipefail
+
+# Root-owned helper scoped solely to toggling [security].require_ir in
+# /etc/facelock/config.toml and restarting facelock-daemon.service.
+
+if [[ $# -ne 1 || ( "$1" != "true" && "$1" != "false" ) ]]; then
+  echo "Usage: $(basename "$0") <true|false>" >&2
+  exit 1
+fi
+
+new_val="$1"
+
+# Ignore override env vars when running as root so unprivileged callers
+# cannot redirect root writes.
+if [[ $EUID -eq 0 ]]; then
+  cfg="/etc/facelock/config.toml"
+else
+  cfg="${FACELOCK_CONFIG_OVERRIDE:-/etc/facelock/config.toml}"
+fi
+
+cfg_dir=$(dirname "$cfg")
+if [[ -L "$cfg_dir" || -L "$cfg" || -d "$cfg" ]]; then
+  echo "Error: $cfg (or its parent) is a symlink or directory. Refusing to modify." >&2
+  exit 1
+fi
+
+if [[ ! -f "$cfg" ]]; then
+  mkdir -p "$cfg_dir"
+  if [[ "$new_val" == "false" ]]; then
+    printf '[security]\nrequire_ir = false\n' > "$cfg"
+  else
+    printf '[security]\n# require_ir = true\n' > "$cfg"
+  fi
+  chmod 0644 "$cfg" 2>/dev/null || true
+  systemctl restart facelock-daemon.service 2>/dev/null || true
+  exit 0
+fi
+
+if [[ "$new_val" == "true" ]]; then
+  if grep -qE '^[[:space:]]*require_ir[[:space:]]*=' "$cfg"; then
+    sed -i -E "s/^[[:space:]]*require_ir[[:space:]]*=.*/# require_ir = true/" "$cfg"
+  fi
+else
+  if grep -qE '^[#[:space:]]*require_ir[[:space:]]*=' "$cfg"; then
+    sed -i -E "s/^[#[:space:]]*require_ir[[:space:]]*=.*/require_ir = false/" "$cfg"
+  elif grep -qE '^\[security\]' "$cfg"; then
+    sed -i -E "/^\[security\]/a require_ir = false" "$cfg"
+  else
+    printf '\n[security]\nrequire_ir = false\n' >> "$cfg"
+  fi
+fi
+
+chmod 0644 "$cfg" 2>/dev/null || true
+systemctl restart facelock-daemon.service 2>/dev/null || true

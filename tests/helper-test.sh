@@ -51,6 +51,9 @@ export FACELOCK_SYSTEM_PLUGIN_DIR=$T/sysplugins
 export FACELOCK_STATE_DIR=$T/state
 export FACELOCK_CONFIG_OVERRIDE=$T/config.toml
 export FACELOCK_BIN=$T/no-facelock-here
+cp "$(cd "$HERE/.." && pwd)/scripts/facelock-set-ir" "$T/facelock-set-ir"
+chmod +x "$T/facelock-set-ir"
+export FACELOCK_SET_IR_HELPER="$T/facelock-set-ir"
 unset HYPRLAND_INSTANCE_SIGNATURE SUDO_USER
 export PATH="$BIN:$T/minbin"
 
@@ -300,21 +303,38 @@ run dismiss-lock-explorer-pam
 check "dismiss-lock-explorer-pam creates state file" test -f "$FACELOCK_STATE_DIR/dismiss_lock_explorer_pam"
 
 # ---------- require_ir toggle round trip (pkexec path) ----------
+cat > "$FACELOCK_CONFIG_OVERRIDE" <<'EOF'
+[security]
+# require_ir = true
+abort_if_ssh = true
+EOF
+: > "$CALLS"
 run require-ir-toggle
 check "require-ir-toggle: default -> require_ir = false" grep -qE '^require_ir = false$' "$FACELOCK_CONFIG_OVERRIDE"
-check "require-ir-toggle: default -> abort_if_ssh = false" grep -qE '^abort_if_ssh = false$' "$FACELOCK_CONFIG_OVERRIDE"
+check "require-ir-toggle: preserves abort_if_ssh = true" grep -qE '^abort_if_ssh = true$' "$FACELOCK_CONFIG_OVERRIDE"
+check "require-ir-toggle: pkexec runs scoped helper directly" grep -q "^pkexec $FACELOCK_SET_IR_HELPER false$" "$CALLS"
 check "require-ir-toggle: daemon restart issued" grep -q 'systemctl restart facelock-daemon.service' "$CALLS"
 
 run require-ir-toggle
 check "require-ir-toggle: back to default comments require_ir" grep -qE '^# require_ir = true$' "$FACELOCK_CONFIG_OVERRIDE"
-check "require-ir-toggle: back to default drops abort_if_ssh" bash -c "! grep -q 'abort_if_ssh' '$FACELOCK_CONFIG_OVERRIDE'"
+check "require-ir-toggle: back to default preserves abort_if_ssh = true" grep -qE '^abort_if_ssh = true$' "$FACELOCK_CONFIG_OVERRIDE"
 
 run set-require-ir maybe 2>/dev/null
 check "set-require-ir: invalid value rejected" test $? -ne 0
 
+"$FACELOCK_SET_IR_HELPER" maybe 2>/dev/null
+check "facelock-set-ir: invalid value rejected" test $? -ne 0
+
 FACELOCK_CONFIG_OVERRIDE=$T/fresh.toml run do-set-require-ir false
-check "do-set-require-ir: creates config from scratch" \
-  bash -c "grep -q 'require_ir = false' '$T/fresh.toml' && grep -q 'abort_if_ssh = false' '$T/fresh.toml'"
+check "do-set-require-ir: creates config without abort_if_ssh" \
+  bash -c "grep -q 'require_ir = false' '$T/fresh.toml' && ! grep -q 'abort_if_ssh' '$T/fresh.toml'"
+
+# Missing root-owned helper falls back to terminal install + run (never pkexec bash -c)
+: > "$TERMS"
+: > "$CALLS"
+FACELOCK_SET_IR_HELPER="$T/missing-set-ir" run set-require-ir false; sleep 0.4
+check "set-require-ir: missing helper uses terminal install" grep -q "install -D -o root -g root -m 0755" "$TERMS"
+check "set-require-ir: missing helper does not invoke pkexec" bash -c "! grep -q '^pkexec ' '$CALLS'"
 
 # ---------- install lock face PAM ----------
 rm -f "$FACELOCK_PAM_DIR/omarchy-lock-face"

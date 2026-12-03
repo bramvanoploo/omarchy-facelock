@@ -45,13 +45,17 @@ check "[foo.security] is not treated as [security]" "true" "$(get_require_ir)"
 rm -f "$cfg"
 do_set_require_ir false
 check "fresh file gets require_ir = false" "false" "$(get_require_ir)"
-if grep -qE '^abort_if_ssh = false$' "$cfg"; then a=present; else a=missing; fi
-check "fresh file gets abort_if_ssh = false" "present" "$a"
+if grep -qE 'abort_if_ssh' "$cfg"; then a=present; else a=missing; fi
+check "fresh file does not add abort_if_ssh = false" "missing" "$a"
+
+printf '[security]\nrequire_ir = true\nabort_if_ssh = true\n' >"$cfg"
+do_set_require_ir false
+check "false preserves abort_if_ssh = true" "true" "$(grep -qE '^abort_if_ssh = true$' "$cfg" && echo true || echo false)"
 
 do_set_require_ir true
 check "true resets require_ir to default" "true" "$(get_require_ir)"
-if grep -qE '^[#[:space:]]*abort_if_ssh[[:space:]]*=' "$cfg"; then a=present; else a=removed; fi
-check "true removes abort_if_ssh" "removed" "$a"
+if grep -qE '^abort_if_ssh = true$' "$cfg"; then a=preserved; else a=removed; fi
+check "true preserves abort_if_ssh" "preserved" "$a"
 
 h1=$(sha256sum "$cfg")
 do_set_require_ir true
