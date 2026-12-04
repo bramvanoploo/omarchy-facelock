@@ -733,13 +733,15 @@ do_setup() {
 
   echo "=== Launching Facelock Setup Wizard ==="
   echo ""
-  # Privileged setup step: installs the root-owned IR helper from the reviewed
-  # release (git object + pinned checksum). Non-fatal for the wizard itself, but
-  # the IR toggle stays unavailable until it succeeds.
+  # Privileged setup step: installs the root-owned IR helper from the release tag
+  # fetched from the plugin's upstream (verified against the checksum pinned in
+  # that tag). Non-fatal for the wizard itself, but the IR toggle stays
+  # unavailable until it succeeds.
   if ! install_set_ir_helper; then
     echo "Notice: the root-owned IR helper was not installed, so the IR camera"
-    echo "setting in the bar cannot be changed. Re-run the Setup Wizard after"
-    echo "installing/updating this plugin from the marketplace."
+    echo "setting in the bar cannot be changed. Re-run the Setup Wizard with"
+    echo "network access to this plugin's upstream, after installing or updating"
+    echo "it from the marketplace."
     echo ""
   fi
   sudo facelock setup
@@ -817,48 +819,67 @@ is_valid_set_ir_helper() {
   return 0
 }
 
-# The plugin checkout is a user-writable directory, so its working tree is not a
-# trusted source for code that later runs as root. Install the bytes from the git
-# object of the checked-out release instead, and require them to match the
-# checksum committed beside them in scripts/root-helpers.sha256.
-# shortcut: this pins the reviewed commit's content; a local rewrite of the
-# checkout's whole history still defeats it, which a signed release tag would
-# not. Add signature verification if the marketplace ever pins by signature.
+# Canonical upstream of this plugin. Deliberately a constant: it is not taken from
+# the checkout, from the manifest, or from the environment.
+SET_IR_UPSTREAM_URL="https://github.com/bramvanoploo/omarchy-facelock"
+
+# Everything in the plugin checkout is user-writable - working tree, git objects,
+# refs and .git/config - so nothing inside it can vouch for code that later runs
+# as root: a planted helper and a matching digest can agree without either one
+# being the reviewed release. Take both from the release tag fetched over HTTPS
+# from the canonical upstream instead, into a throwaway repository created with
+# the user's and system's git config ignored (so a url.<base>.insteadOf rewrite
+# cannot redirect the fetch). Git objects are content-addressed and only the
+# repository owner can move that tag, so the installed bytes are the published
+# ones no matter what the checkout contains.
+# shortcut: the trust anchor is the upstream account plus TLS - it proves what the
+# owner published for this version, not that a reviewer signed it. Move to
+# minisign/GPG verification with a key kept outside the checkout if the
+# marketplace ever ships a key mechanism.
 install_set_ir_helper() {
   local helper_rel="scripts/facelock-set-ir"
   local sums_rel="scripts/root-helpers.sha256"
   local root="$(dirname "$HELPER_DIR")"
-  local tmp want got
+  local version ref repo tmp want got rc=1
   if ! command -v git >/dev/null 2>&1; then
     echo "Error: git is required to install the IR helper from the reviewed release." >&2
     return 1
   fi
-  tmp=$(mktemp "${TMPDIR:-/tmp}/facelock-set-ir.XXXXXX") || return 1
-  # Read from the git object, never from the working-tree file.
-  if ! git -C "$root" show "HEAD:$helper_rel" >"$tmp" 2>/dev/null; then
-    echo "Error: $helper_rel is not committed in this plugin checkout; refusing to install an unverified IR helper." >&2
-    rm -f "$tmp"
+  # The version in the checkout only selects which upstream tag to verify against;
+  # a tampered value can at worst install an older published release, never a
+  # forged one. Anything that is not a plain x.y.z version is refused.
+  version=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+    "$root/manifest.json" 2>/dev/null | head -n1)
+  if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "Error: no release version found in $root/manifest.json; refusing to install the IR helper." >&2
     return 1
   fi
-  want=$(git -C "$root" show "HEAD:$sums_rel" 2>/dev/null | awk -v p="$helper_rel" '$2 == p { print $1; exit }')
-  if [[ -z "$want" ]]; then
-    echo "Error: no reviewed-release checksum for $helper_rel in $sums_rel; refusing to install the IR helper." >&2
-    rm -f "$tmp"
-    return 1
-  fi
-  got=$(sha256sum "$tmp" | awk '{ print $1 }')
-  if [[ "$got" != "$want" ]]; then
-    echo "Error: IR helper does not match the reviewed release ($helper_rel); refusing to install it as root." >&2
-    rm -f "$tmp"
-    return 1
-  fi
-  if [[ $EUID -eq 0 ]]; then
-    install -D -o root -g root -m 0755 "$tmp" "$SET_IR_HELPER"
+  ref="refs/tags/v$version"
+  repo=$(mktemp -d "${TMPDIR:-/tmp}/facelock-release.XXXXXX") || return 1
+  if git init -q --bare "$repo/upstream" &&
+     GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null HOME="$repo" \
+       git -C "$repo/upstream" fetch -q --no-tags "$SET_IR_UPSTREAM_URL" "+$ref:$ref" &&
+     git -C "$repo/upstream" show "$ref:$helper_rel" >"$repo/helper" 2>/dev/null
+  then
+    tmp="$repo/helper"
+    want=$(git -C "$repo/upstream" show "$ref:$sums_rel" 2>/dev/null |
+      awk -v p="$helper_rel" '$2 == p { print $1; exit }')
+    got=$(sha256sum "$tmp" | awk '{ print $1 }')
+    if [[ -z "$want" ]]; then
+      echo "Error: no reviewed-release checksum for $helper_rel in $ref; refusing to install the IR helper." >&2
+    elif [[ "$got" != "$want" ]]; then
+      echo "Error: IR helper does not match the reviewed release ($helper_rel); refusing to install it as root." >&2
+    elif [[ $EUID -eq 0 ]]; then
+      install -D -o root -g root -m 0755 "$tmp" "$SET_IR_HELPER"
+      rc=$?
+    else
+      sudo install -D -o root -g root -m 0755 "$tmp" "$SET_IR_HELPER"
+      rc=$?
+    fi
   else
-    sudo install -D -o root -g root -m 0755 "$tmp" "$SET_IR_HELPER"
+    echo "Error: could not fetch $ref from $SET_IR_UPSTREAM_URL; refusing to install the IR helper. This step needs network access to the plugin's upstream." >&2
   fi
-  local rc=$?
-  rm -f "$tmp"
+  rm -rf "$repo"
   return $rc
 }
 

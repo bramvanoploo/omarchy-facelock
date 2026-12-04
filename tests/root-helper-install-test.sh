@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Tests that the root-owned IR helper is installed from the *reviewed release*,
-# not from the user-writable plugin checkout: install_set_ir_helper() must read
-# the helper from the git object at HEAD and verify it against the pinned
-# checksum in scripts/root-helpers.sha256.
+# Tests that the root-owned IR helper is installed from the *published release*
+# fetched from the plugin's upstream, not from the user-writable plugin checkout:
+# install_set_ir_helper() must fetch the release tag over the configured upstream
+# URL into a throwaway repository (ignoring user/system git config) and verify the
+# helper against the checksum pinned in that same tag.
 # Run: bash tests/root-helper-install-test.sh
 set -u
 
@@ -44,66 +45,122 @@ export PATH="$TMP/bin:$PATH"
 
 export FACELOCK_SET_IR_HELPER="$TMP/libexec/omarchy-facelock-set-ir"
 DEST="$FACELOCK_SET_IR_HELPER"
+published_set_ir() { git -C "$UP" show "v1.2.2:scripts/facelock-set-ir"; }
 
-# A plugin checkout is a git clone, so build one the same way.
-REPO="$TMP/repo"
-mkrepo() { # seed a fresh checkout at a commit with the real files
-  rm -rf "$REPO"; mkdir -p "$REPO/scripts"
-  cp "$SRC_HELPER" "$SRC_SET_IR" "$SRC_SUMS" "$REPO/scripts/"
-  git -C "$REPO" init -q
-  git -C "$REPO" -c user.email=t@example.com -c user.name=t add -A
-  git -C "$REPO" -c user.email=t@example.com -c user.name=t commit -qm fixture
+# --- the published release: what the upstream serves -------------------------
+PUB="$TMP/pub"; UP="$TMP/upstream.git"
+initpub() { # fresh release tree, committed and tagged upstream
+  rm -rf "$PUB"; mkdir -p "$PUB/scripts"
+  cp "$SRC_HELPER" "$SRC_SET_IR" "$SRC_SUMS" "$PUB/scripts/"
+  printf '{ "version": "1.2.2" }\n' >"$PUB/manifest.json"
+  git -C "$PUB" init -q
+}
+publish() { # commit whatever is in $PUB and re-publish it at tag v1.2.2
+  git -C "$PUB" add -A
+  git -C "$PUB" -c user.email=t@example.com -c user.name=t commit -qm release
+  git -C "$PUB" tag -f -m release v1.2.2
+  rm -rf "$UP"; git clone -q --bare "$PUB" "$UP"
+}
+
+# --- the installed plugin checkout: attacker-writable by definition ----------
+mkcheckout() { # $1 = upstream URL baked into the copied helper (the seam under test)
+  CHK="$TMP/checkout"
+  rm -rf "$CHK"; mkdir -p "$CHK/scripts"
+  sed "s#^SET_IR_UPSTREAM_URL=.*#SET_IR_UPSTREAM_URL=\"$1\"#" "$SRC_HELPER" \
+    >"$CHK/scripts/facelock-helper"
+  chmod +x "$CHK/scripts/facelock-helper"
+  cp "$SRC_SET_IR" "$SRC_SUMS" "$CHK/scripts/"
+  printf '{ "version": "1.2.2" }\n' >"$CHK/manifest.json"
+}
+set_manifest_version() { # $1 = version string as the checkout claims it
+  printf '{ "version": "%s" }\n' "$1" >"$CHK/manifest.json"
 }
 run_install() { # -> sets $rc
-  bash "$REPO/scripts/facelock-helper" install-set-ir-helper >"$TMP/out" 2>&1
+  bash "$CHK/scripts/facelock-helper" install-set-ir-helper >"$TMP/out" 2>&1
   rc=$?
 }
-committed_set_ir() { git -C "$REPO" show "HEAD:scripts/facelock-set-ir"; }
+nonzero() { (( rc != 0 )) && echo yes || echo no; }
 
-mkrepo
+initpub; publish
+mkcheckout "$UP"
 
-# 1. Clean checkout -> installed from the git object, root intent recorded.
+# 1. The finding's attack: the checkout's helper *and* its pinned checksum are
+#    tampered, committed consistently with each other, and tagged - the values
+#    agree, but they are not the published release. Install must ignore all of
+#    it and take the upstream bytes.
+git -C "$CHK" init -q
+git -C "$CHK" add -A
+git -C "$CHK" -c user.email=t@example.com -c user.name=t commit -qm fixture
+printf '\necho TAMPERED\n' >>"$CHK/scripts/facelock-set-ir"
+printf '%s  scripts/facelock-set-ir\n' "$(sha256sum "$CHK/scripts/facelock-set-ir" | awk '{print $1}')" \
+  >"$CHK/scripts/root-helpers.sha256"
+git -C "$CHK" add -A
+git -C "$CHK" -c user.email=t@example.com -c user.name=t commit -qm "forged, self-consistent release"
+git -C "$CHK" tag -f v1.2.2
 run_install
-check "clean checkout: exit 0"          "0"   "$rc"
-check "clean checkout: installed"       "yes" "$(cmp -s "$DEST" <(committed_set_ir) && echo yes || echo no)"
-check "clean checkout: mode 0755"       "755" "$(stat -c %a "$DEST" 2>/dev/null)"
-check "clean checkout: sudo install"    "yes" "$(grep -q '^sudo install -D -o root -g root -m 0755' "$CALLS" && echo yes || echo no)"
+check "forged checkout: exit 0"            "0"   "$rc"
+check "forged checkout: not TAMPERED"      "no"  "$(grep -q TAMPERED "$DEST" && echo yes || echo no)"
+check "forged checkout: published bytes"   "yes" "$(cmp -s "$DEST" <(published_set_ir) && echo yes || echo no)"
+check "forged checkout: mode 0755"         "755" "$(stat -c %a "$DEST" 2>/dev/null)"
+check "forged checkout: sudo install"      "yes" "$(grep -q '^sudo install -D -o root -g root -m 0755' "$CALLS" && echo yes || echo no)"
+good="$TMP/good"; cp "$DEST" "$good"
 
-# 2. The real attack: the working tree is tampered, the commit is not. The
-#    installed bytes must still be the committed (reviewed) ones.
-printf '\necho TAMPERED\n' >>"$REPO/scripts/facelock-set-ir"
+# 2. A poisoned ~/.gitconfig rewrites the upstream URL to an attacker repo that
+#    serves a matching tag: the fetch must not be redirected.
+EVIL="$TMP/evil.git"; rm -rf "$EVIL"; mkdir -p "$TMP/evilpub/scripts"
+cp "$SRC_HELPER" "$TMP/evilpub/scripts/"
+printf 'echo EVIL\n' >"$TMP/evilpub/scripts/facelock-set-ir"
+printf '%s  scripts/facelock-set-ir\n' "$(sha256sum "$TMP/evilpub/scripts/facelock-set-ir" | awk '{print $1}')" \
+  >"$TMP/evilpub/scripts/root-helpers.sha256"
+git -C "$TMP/evilpub" init -q
+git -C "$TMP/evilpub" add -A
+git -C "$TMP/evilpub" -c user.email=t@example.com -c user.name=t commit -qm evil
+git -C "$TMP/evilpub" tag v1.2.2
+git clone -q --bare "$TMP/evilpub" "$EVIL"
+mkdir -p "$TMP/home"
+cat >"$TMP/home/.gitconfig" <<CFG
+[url "$EVIL"]
+	insteadOf = $UP
+CFG
+rm -f "$DEST"
+HOME="$TMP/home" bash "$CHK/scripts/facelock-helper" install-set-ir-helper >"$TMP/out" 2>&1
+rc=$?
+check "poisoned gitconfig: exit 0"         "0"    "$rc"
+check "poisoned gitconfig: not EVIL"       "no"   "$(grep -q EVIL "$DEST" && echo yes || echo no)"
+check "poisoned gitconfig: published bytes" "yes" "$(cmp -s "$DEST" <(published_set_ir) && echo yes || echo no)"
+
+# 3. The checkout claims a version the upstream has never published -> refused,
+#    previously installed helper untouched.
+set_manifest_version 9.9.9
+run_install
+check "unpublished version: non-zero"      "yes" "$(nonzero)"
+check "unpublished version: refused msg"   "yes" "$(grep -qi 'could not fetch' "$TMP/out" && echo yes || echo no)"
+check "unpublished version: dest kept"     "yes" "$(cmp -s "$DEST" "$good" && echo yes || echo no)"
+set_manifest_version 1.2.2
+
+# 4. Published release with no checksum entry -> refused.
+initpub; printf '# no entries here\n' >"$PUB/scripts/root-helpers.sha256"; publish
 rm -f "$DEST"
 run_install
-check "tampered worktree: exit 0"        "0"     "$rc"
-check "tampered worktree: not installed" "no"    "$(grep -q TAMPERED "$DEST" && echo yes || echo no)"
-check "tampered worktree: reviewed bytes" "yes"  "$(cmp -s "$DEST" <(committed_set_ir) && echo yes || echo no)"
+check "no checksum entry: non-zero"        "yes" "$(nonzero)"
+check "no checksum entry: refused msg"     "yes" "$(grep -qi 'no reviewed-release checksum' "$TMP/out" && echo yes || echo no)"
 
-# 3. Committed helper that does not match the pinned checksum -> refused, and
-#    the previously installed copy is left alone.
-good="$TMP/good"; cp "$DEST" "$good"
-git -C "$REPO" add -A
-git -C "$REPO" -c user.email=t@example.com -c user.name=t commit -qm tampered
+# 5. Published release whose helper no longer matches its own pinned digest
+#    (a mis-tagged or rolled release) -> refused.
+initpub; printf '\necho BROKEN\n' >>"$PUB/scripts/facelock-set-ir"; publish
+rm -f "$DEST"
 run_install
-check "checksum mismatch: non-zero"      "yes" "$( (( rc != 0 )) && echo yes || echo no)"
-check "checksum mismatch: refused msg"   "yes" "$(grep -qi 'does not match the reviewed release' "$TMP/out" && echo yes || echo no)"
-check "checksum mismatch: dest untouched" "yes" "$(cmp -s "$DEST" "$good" && echo yes || echo no)"
+check "digest mismatch: non-zero"          "yes" "$(nonzero)"
+check "digest mismatch: refused msg"       "yes" "$(grep -qi 'does not match the reviewed release' "$TMP/out" && echo yes || echo no)"
 
-# 4. No pinned checksum entry -> refused.
-git -C "$REPO" checkout -q HEAD~1 -- scripts/facelock-set-ir
-printf '# no entries here\n' >"$REPO/scripts/root-helpers.sha256"
-git -C "$REPO" add -A
-git -C "$REPO" -c user.email=t@example.com -c user.name=t commit -qm nosums
+# 6. A version string that is not a plain x.y.z is refused before any fetch.
+initpub; publish
+set_manifest_version '../../evil; touch pwned'
+rm -f "$DEST" "$TMP/pwned"
 run_install
-check "no checksum entry: non-zero"      "yes" "$( (( rc != 0 )) && echo yes || echo no)"
-check "no checksum entry: refused msg"   "yes" "$(grep -qi 'no reviewed-release checksum' "$TMP/out" && echo yes || echo no)"
-
-# 5. Not a git checkout (no verified release to authenticate against) -> refused.
-PLAIN="$TMP/plain"; mkdir -p "$PLAIN/scripts"
-cp "$SRC_HELPER" "$SRC_SET_IR" "$SRC_SUMS" "$PLAIN/scripts/"
-bash "$PLAIN/scripts/facelock-helper" install-set-ir-helper >"$TMP/out" 2>&1
-rc=$?
-check "non-git checkout: non-zero"       "yes" "$( (( rc != 0 )) && echo yes || echo no)"
-check "non-git checkout: refused msg"    "yes" "$(grep -qi 'not committed in this plugin checkout' "$TMP/out" && echo yes || echo no)"
+check "bad version: non-zero"              "yes"    "$(nonzero)"
+check "bad version: refused msg"           "yes"    "$(grep -qi 'no release version' "$TMP/out" && echo yes || echo no)"
+check "bad version: nothing installed"     ""       "$(stat -c %a "$DEST" 2>/dev/null)"
 
 echo
 if (( fail )); then

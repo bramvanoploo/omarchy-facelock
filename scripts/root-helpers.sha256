@@ -1,7 +1,8 @@
 # SHA-256 of every plugin file that is installed into a root-owned path and
-# later executed as root. install_set_ir_helper() reads this file, and the
-# helper itself, from the git object of the checked-out release - never from
-# the user-writable working tree - so a tampered checkout cannot reach root.
-# Regenerate after changing the helper:
+# later executed as root. install_set_ir_helper() reads this file, and the helper
+# itself, from the release tag fetched over HTTPS from the plugin's upstream -
+# never from the user-writable checkout - so it describes the published release
+# rather than whatever the checkout happens to hold.
+# Regenerate after changing the helper, then commit so the tag carries it:
 #   sha256sum scripts/facelock-set-ir > scripts/root-helpers.sha256
 e7f6c80526f2b0053eca57e9016d2e2bc180b8f84bc6a076d089037b0fb6e400  scripts/facelock-set-ir
