@@ -69,6 +69,8 @@ Run the test suites (helper backend + QML model):
 ```bash
 bash tests/helper-test.sh      # sandboxed script tests, fake PATH/stubs
 bash tests/require-ir-test.sh
+bash tests/set-ir-helper-test.sh      # root-owned IR helper (TOML + restart)
+bash tests/root-helper-install-test.sh # installs helper from the reviewed release
 QT_QPA_PLATFORM=offscreen qmltestrunner -input tests
 ```
 

@@ -733,7 +733,15 @@ do_setup() {
 
   echo "=== Launching Facelock Setup Wizard ==="
   echo ""
-  install_set_ir_helper 2>/dev/null || true
+  # Privileged setup step: installs the root-owned IR helper from the reviewed
+  # release (git object + pinned checksum). Non-fatal for the wizard itself, but
+  # the IR toggle stays unavailable until it succeeds.
+  if ! install_set_ir_helper; then
+    echo "Notice: the root-owned IR helper was not installed, so the IR camera"
+    echo "setting in the bar cannot be changed. Re-run the Setup Wizard after"
+    echo "installing/updating this plugin from the marketplace."
+    echo ""
+  fi
   sudo facelock setup
 }
 
@@ -809,14 +817,49 @@ is_valid_set_ir_helper() {
   return 0
 }
 
+# The plugin checkout is a user-writable directory, so its working tree is not a
+# trusted source for code that later runs as root. Install the bytes from the git
+# object of the checked-out release instead, and require them to match the
+# checksum committed beside them in scripts/root-helpers.sha256.
+# shortcut: this pins the reviewed commit's content; a local rewrite of the
+# checkout's whole history still defeats it, which a signed release tag would
+# not. Add signature verification if the marketplace ever pins by signature.
 install_set_ir_helper() {
-  local src="$HELPER_DIR/facelock-set-ir"
-  [[ -f "$src" ]] || return 1
-  if [[ $EUID -eq 0 ]]; then
-    install -D -o root -g root -m 0755 "$src" "$SET_IR_HELPER"
-  else
-    sudo install -D -o root -g root -m 0755 "$src" "$SET_IR_HELPER"
+  local helper_rel="scripts/facelock-set-ir"
+  local sums_rel="scripts/root-helpers.sha256"
+  local root="$(dirname "$HELPER_DIR")"
+  local tmp want got
+  if ! command -v git >/dev/null 2>&1; then
+    echo "Error: git is required to install the IR helper from the reviewed release." >&2
+    return 1
   fi
+  tmp=$(mktemp "${TMPDIR:-/tmp}/facelock-set-ir.XXXXXX") || return 1
+  # Read from the git object, never from the working-tree file.
+  if ! git -C "$root" show "HEAD:$helper_rel" >"$tmp" 2>/dev/null; then
+    echo "Error: $helper_rel is not committed in this plugin checkout; refusing to install an unverified IR helper." >&2
+    rm -f "$tmp"
+    return 1
+  fi
+  want=$(git -C "$root" show "HEAD:$sums_rel" 2>/dev/null | awk -v p="$helper_rel" '$2 == p { print $1; exit }')
+  if [[ -z "$want" ]]; then
+    echo "Error: no reviewed-release checksum for $helper_rel in $sums_rel; refusing to install the IR helper." >&2
+    rm -f "$tmp"
+    return 1
+  fi
+  got=$(sha256sum "$tmp" | awk '{ print $1 }')
+  if [[ "$got" != "$want" ]]; then
+    echo "Error: IR helper does not match the reviewed release ($helper_rel); refusing to install it as root." >&2
+    rm -f "$tmp"
+    return 1
+  fi
+  if [[ $EUID -eq 0 ]]; then
+    install -D -o root -g root -m 0755 "$tmp" "$SET_IR_HELPER"
+  else
+    sudo install -D -o root -g root -m 0755 "$tmp" "$SET_IR_HELPER"
+  fi
+  local rc=$?
+  rm -f "$tmp"
+  return $rc
 }
 
 cmd_set_require_ir() {
@@ -986,6 +1029,9 @@ case "${1:-status}" in
   do-set-require-ir)
     shift
     do_set_require_ir "$@"
+    ;;
+  install-set-ir-helper)
+    install_set_ir_helper
     ;;
   run)
     shift

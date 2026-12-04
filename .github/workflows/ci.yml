@@ -25,6 +25,9 @@ jobs:
       - name: root-owned IR helper tests
         run: bash tests/set-ir-helper-test.sh
 
+      - name: reviewed-release helper install tests
+        run: bash tests/root-helper-install-test.sh
+
       - name: facelock-helper behavior tests
         run: bash tests/helper-test.sh
 
