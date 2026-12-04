@@ -61,16 +61,40 @@ fi
 chmod 755 "$TMP/etc_facelock"
 
 printf 'require_ir = false\n' >"$cfg"
-check "top-level false is read" "false" "$(get_require_ir)"
+check "top-level require_ir outside [security] is unknown" "unknown" "$(get_require_ir)"
 
 printf '[security]\nrequire_ir=false\n' >"$cfg"
 check "security section without spaces is read" "false" "$(get_require_ir)"
 
+printf '[ security ]\nrequire_ir = false\n' >"$cfg"
+check "spaced [ security ] header is read" "false" "$(get_require_ir)"
+
+printf '["security"]\nrequire_ir = false\n' >"$cfg"
+check "quoted [\"security\"] header is read" "false" "$(get_require_ir)"
+
+printf 'security.require_ir = false\n' >"$cfg"
+check "dotted security.require_ir is read" "false" "$(get_require_ir)"
+
+printf 'security = { require_ir = false }\n' >"$cfg"
+check "inline security table is read" "false" "$(get_require_ir)"
+
+printf 'note = """\n[security]\nrequire_ir = false\n"""\n' >"$cfg"
+check "multiline string literal does not spoof policy" "true" "$(get_require_ir)"
+
 printf '[audit]\nrequire_ir = false\n' >"$cfg"
 check "require_ir outside [security] is ignored" "true" "$(get_require_ir)"
 
+printf '[security]\n# nothing\n[[audit]]\nrequire_ir = false\n' >"$cfg"
+check "[[audit]] array table does not leak security section" "true" "$(get_require_ir)"
+
 printf '[security]\n# nothing\n[[security]]\nrequire_ir = false\n' >"$cfg"
-check "[[security]] header does not leak security section" "true" "$(get_require_ir)"
+check "invalid TOML ([security] + [[security]]) returns unknown" "unknown" "$(get_require_ir)"
+
+printf '[security]\nrequire_ir = "false"\n' >"$cfg"
+check "non-boolean require_ir returns unknown" "unknown" "$(get_require_ir)"
+
+printf '[security]\nrequire_ir = 0\n' >"$cfg"
+check "integer require_ir returns unknown" "unknown" "$(get_require_ir)"
 
 printf '[foo.security]\nrequire_ir = false\n' >"$cfg"
 check "[foo.security] is not treated as [security]" "true" "$(get_require_ir)"

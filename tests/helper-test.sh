@@ -289,12 +289,41 @@ if [[ $EUID -ne 0 ]]; then
   run require-ir-toggle 2>/dev/null
   check "require-ir-toggle: unreadable config refuses to guess false" test $? -ne 0
   chmod 644 "$FACELOCK_CONFIG_OVERRIDE"
-  cat > "$FACELOCK_CONFIG_OVERRIDE" <<'EOF'
+fi
+
+# ---------- TOML edge cases aligned between status and set-require-ir ----------
+printf '[ security ]\nrequire_ir = false\n' > "$FACELOCK_CONFIG_OVERRIDE"
+out=$(run status)
+check "status: spaced [ security ] require_ir = false -> requireIr false" \
+  jq -e '.requireIr == false' <<<"$out"
+: > "$TERMS"
+run set-require-ir true; sleep 0.4
+check "set-require-ir true: spaced [ security ] does not skip write" \
+  grep -q "do-set-require-ir true" "$TERMS"
+
+printf 'security.require_ir = false\n' > "$FACELOCK_CONFIG_OVERRIDE"
+out=$(run status)
+check "status: dotted security.require_ir = false -> requireIr false" \
+  jq -e '.requireIr == false' <<<"$out"
+: > "$TERMS"
+run set-require-ir true; sleep 0.4
+check "set-require-ir true: dotted security.require_ir does not skip write" \
+  grep -q "do-set-require-ir true" "$TERMS"
+
+printf '[security]\nrequire_ir = "false"\n' > "$FACELOCK_CONFIG_OVERRIDE"
+out=$(run status)
+check "status: non-boolean require_ir -> requireIr null" \
+  jq -e '.requireIr == null' <<<"$out"
+: > "$TERMS"
+run set-require-ir true; sleep 0.4
+check "set-require-ir true: non-boolean require_ir does not skip write" \
+  grep -q "do-set-require-ir true" "$TERMS"
+
+cat > "$FACELOCK_CONFIG_OVERRIDE" <<'EOF'
 [security]
 # require_ir = true
 # abort_if_ssh = true
 EOF
-fi
 
 # ---------- has_ir_camera caching ----------
 rm -f "$FACELOCK_STATE_DIR/ir_camera_cache"

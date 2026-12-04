@@ -54,29 +54,39 @@ get_require_ir() {
   cfg_dir=$(dirname "$cfg")
   parent_dir=$(dirname "$cfg_dir")
   if [[ -f "$cfg" && -r "$cfg" ]]; then
-    local line val="true" current_section=""
-    if ! {
-      while IFS= read -r line || [[ -n "$line" ]]; do
-        line="${line%%#*}"
-        line="${line#"${line%%[![:space:]]*}"}"
-        line="${line%"${line##*[![:space:]]}"}"
-        if [[ "$line" =~ ^\[\[.*\]\] ]]; then
-          # [[array tables]] end the current section; require_ir inside them is
-          # not the security gate.
-          current_section="__array__"
-        elif [[ "$line" =~ ^\[([a-zA-Z0-9_.-]+)\] ]]; then
-          current_section="${BASH_REMATCH[1]}"
-        elif [[ -z "$current_section" || "$current_section" == "security" ]]; then
-          if [[ "$line" =~ ^require_ir[[:space:]]*=[[:space:]]*(true|false) ]]; then
-            val="${BASH_REMATCH[1]}"
-          fi
-        fi
-      done
-    } < "$cfg" 2>/dev/null; then
-      echo "unknown"
-      return 0
-    fi
-    echo "$val"
+    python3 -c '
+import sys, tomllib
+
+try:
+    with open(sys.argv[1], "rb") as f:
+        data = tomllib.loads(f.read().decode("utf-8"))
+except Exception:
+    print("unknown")
+    sys.exit(0)
+
+if not isinstance(data, dict) or "require_ir" in data:
+    print("unknown")
+    sys.exit(0)
+
+if "security" not in data:
+    print("true")
+    sys.exit(0)
+
+sec = data["security"]
+if not isinstance(sec, dict):
+    print("unknown")
+    sys.exit(0)
+
+if "require_ir" not in sec:
+    print("true")
+    sys.exit(0)
+
+val = sec["require_ir"]
+if not isinstance(val, bool):
+    print("unknown")
+else:
+    print("true" if val else "false")
+' "$cfg" 2>/dev/null || echo "unknown"
     return 0
   elif [[ -e "$cfg" || -L "$cfg" ]]; then
     # Config exists (or is a symlink) but cannot be read by this user.
@@ -855,7 +865,7 @@ try:
             sys.exit(2)
 
         lines = text.splitlines(keepends=True)
-        sec_hdr = re.compile(r"^\s*\[\s*security\s*\]\s*(#.*)?\s*$")
+        sec_hdr = re.compile(r"^\s*\[\s*(?:security|\"security\"|\x27security\x27)\s*\]\s*(#.*)?\s*$")
         arr_hdr = re.compile(r"^\s*\[\[")
         any_hdr = re.compile(r"^\s*\[\[?[^\]]+\]\]?\s*(#.*)?\s*$")
         key_ir = re.compile(r"^\s*#?\s*require_ir\s*=")
@@ -889,7 +899,8 @@ try:
         sys.exit(3)
 
     sec = reparsed.get("security", {})
-    if not isinstance(sec, dict) or sec.get("require_ir", True) != val:
+    eff_val = sec.get("require_ir", True) if isinstance(sec, dict) else None
+    if not isinstance(sec, dict) or not isinstance(eff_val, bool) or eff_val != val:
         sys.stderr.write("Error: edit did not set security.require_ir as expected; aborting.\n")
         sys.exit(4)
 
