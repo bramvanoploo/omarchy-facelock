@@ -65,4 +65,12 @@ check "setting true twice is a no-op" "$h1" "$h2"
 do_set_require_ir false
 check "false again reads false" "false" "$(get_require_ir)"
 
+# Whitespace-varied [security] header must not get a duplicate table on false.
+printf '[other]\nx = 1\n\n[ security ]\nabort_if_ssh = true\n' >"$cfg"
+do_set_require_ir false
+n=$(grep -cE '^[[:space:]]*\[[[:space:]]*security[[:space:]]*\]' "$cfg")
+check "do_set_require_ir: spaced header not duplicated" "1" "$n"
+check "do_set_require_ir: spaced header gets require_ir = false" "yes" "$(grep -qE '^require_ir = false$' "$cfg" && echo yes || echo no)"
+check "do_set_require_ir: spaced header keeps abort_if_ssh" "yes" "$(grep -qE '^abort_if_ssh = true$' "$cfg" && echo yes || echo no)"
+
 exit $((fail > 0))

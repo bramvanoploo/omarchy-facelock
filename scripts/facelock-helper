@@ -635,8 +635,8 @@ do_set_require_ir() {
     # Set require_ir = false; preserve all other policies (e.g. abort_if_ssh).
     if grep -qE '^[#[:space:]]*require_ir[[:space:]]*=' "$cfg"; then
       $sudo_cmd sed -i -E "s/^[#[:space:]]*require_ir[[:space:]]*=.*/require_ir = false/" "$cfg"
-    elif grep -qE '^\[security\]' "$cfg"; then
-      $sudo_cmd sed -i -E "/^\[security\]/a require_ir = false" "$cfg"
+    elif grep -qE '^[[:space:]]*\[[[:space:]]*security[[:space:]]*\]' "$cfg"; then
+      $sudo_cmd sed -i -E "/^[[:space:]]*\[[[:space:]]*security[[:space:]]*\]/a require_ir = false" "$cfg"
     else
       printf '\n[security]\nrequire_ir = false\n' | $sudo_cmd tee -a "$cfg" >/dev/null
     fi
@@ -850,9 +850,12 @@ cmd_set_require_ir() {
     return 0
   fi
 
-  # Root-owned helper is not yet installed (e.g. plugin upgraded without re-running setup).
-  # Install it explicitly in the terminal and run it.
-  launch_terminal "echo 'Installing root-owned IR helper and updating require_ir...'; sudo install -D -o root -g root -m 0755 '$HELPER_DIR/facelock-set-ir' '$SET_IR_HELPER' && sudo '$SET_IR_HELPER' $new_val && echo '✓ require_ir set to $new_val' && sleep 1"
+  # Root-owned helper is missing, not root-owned, or group/world-writable.
+  # Never install or run helper code from the user-writable checkout as root.
+  # A separate privileged setup step installs it from the verified source.
+  echo "Error: the root-owned IR helper is not installed. Run the Setup Wizard once to install it from the verified source, then toggle the IR setting again." >&2
+  launch_terminal "echo 'The IR setting needs the root-owned helper installed by the Setup Wizard.'; echo 'Open the plugin menu and run Setup once, then try the IR toggle again.'; sleep 6"
+  return 1
 }
 
 cmd_require_ir_toggle() {
