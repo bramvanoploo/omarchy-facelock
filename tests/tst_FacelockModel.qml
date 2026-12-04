@@ -54,6 +54,9 @@ Item {
         function test_parseStatusDefaultsAndBadModelCount() {
             let empty = Model.parseStatus("{}")
             compare(empty.requireIr, true)
+            compare(empty.requireIrKnown, true)
+            let unknownIr = Model.parseStatus('{"requireIr": null}')
+            compare(unknownIr.requireIrKnown, false)
             compare(empty.hasIrCamera, false)
             compare(empty.hyprlockInstalled, false)
             compare(empty.modelCount, 0)

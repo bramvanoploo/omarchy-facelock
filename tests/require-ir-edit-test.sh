@@ -79,9 +79,24 @@ if [[ -n "${SIMULATE_ADMIN_EDIT_DURING_SUDO:-}" ]]; then
   printf '%s' "$SIMULATE_ADMIN_EDIT_DURING_SUDO" > "$TEST_ETC_FACELOCK/config.toml"
 fi
 exec python3 -c '
-import os, sys
+import errno, os, stat, sys
 etc_dir = os.environ["TEST_ETC_FACELOCK"]
 args = [a.replace("/etc/facelock", etc_dir) for a in sys.argv[1:]]
+fail_spec = os.environ.get("STUB_FAIL_DIR_FSYNC_CALLS", "")
+if fail_spec and args[0] == "python3" and len(args) >= 3 and args[1] == "-c":
+    fail_calls = {int(x) for x in fail_spec.split(",") if x}
+    dir_sync_count = [0]
+    orig_fsync = os.fsync
+    def wrapped_fsync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            dir_sync_count[0] += 1
+            if dir_sync_count[0] in fail_calls:
+                raise OSError(errno.EIO, "simulated directory fsync failure")
+        return orig_fsync(fd)
+    os.fsync = wrapped_fsync
+    sys.argv = ["-c"] + args[3:]
+    exec(compile(args[2], "<sudo-stub>", "exec"), {"__name__": "__main__"})
+    sys.exit(0)
 os.execvp(args[0], args)
 ' "$@"
 STUB
@@ -275,5 +290,28 @@ chmod 0644 "$cfg"
 rc=$?
 check "rollback skipped on same-bytes inode replacement: non-zero exit" "nonzero" "$([[ $rc -ne 0 ]] && echo nonzero || echo zero)"
 check "rollback skipped on same-bytes inode replacement: newer inode kept" "yes" "$(grep -qE '^require_ir = false$' "$cfg" && echo yes || echo no)"
+
+# 18. Directory sync failure after commit recovers config without restarting daemon on unsynced commit.
+printf '[security]\nrequire_ir = true\nabort_if_ssh = true\n' >"$cfg"
+before=$(sha256sum "$cfg")
+call_log="$TMP/sync_fail_calls.log"
+: >"$call_log"
+( export STUB_FAIL_DIR_FSYNC_CALLS=1 STUB_CALL_LOG="$call_log"
+  do_set_require_ir false ) >/dev/null 2>&1
+rc=$?
+check "dir sync fails after commit: non-zero exit" "nonzero" "$([[ $rc -ne 0 ]] && echo nonzero || echo zero)"
+check "dir sync fails after commit: config recovered to original bytes" "$before" "$(sha256sum "$cfg")"
+check "dir sync fails after commit: systemctl not invoked on unsynced commit" "0" "$(wc -l < "$call_log")"
+
+# 19. Directory sync failure during recovery too -> backup.toml is preserved on disk.
+printf '[security]\nrequire_ir = true\nabort_if_ssh = true\n' >"$cfg"
+err_out=$( ( export STUB_FAIL_DIR_FSYNC_CALLS=1,2
+  do_set_require_ir false ) 2>&1 >/dev/null )
+rc=$?
+backup_count=$(find "$TMP/etc_facelock" -path '*/.config.toml.stage.*/backup.toml' | wc -l)
+check "dir sync fails in commit + recovery: non-zero exit" "nonzero" "$([[ $rc -ne 0 ]] && echo nonzero || echo zero)"
+check "dir sync fails in commit + recovery: backup preserved on disk" "1" "$backup_count"
+check "dir sync fails in commit + recovery: backup path reported" "yes" "$(grep -q 'Error: rollback failed.*backup retained at' <<<"$err_out" && echo yes || echo no)"
+rm -rf "$TMP/etc_facelock"/.config.toml.stage.*
 
 exit $((fail > 0))

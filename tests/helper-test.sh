@@ -275,6 +275,27 @@ cat > "$FACELOCK_CONFIG_OVERRIDE" <<'EOF'
 # abort_if_ssh = true
 EOF
 
+# ---------- unreadable config treated as unknown ----------
+if [[ $EUID -ne 0 ]]; then
+  printf '[security]\nrequire_ir = false\n' > "$FACELOCK_CONFIG_OVERRIDE"
+  chmod 000 "$FACELOCK_CONFIG_OVERRIDE"
+  out=$(run status)
+  check "status: unreadable config -> requireIr null" \
+    jq -e '.requireIr == null' <<<"$out"
+  : > "$TERMS"
+  run set-require-ir true; sleep 0.4
+  check "set-require-ir true: unreadable config does not skip privileged write" \
+    grep -q "do-set-require-ir true" "$TERMS"
+  run require-ir-toggle 2>/dev/null
+  check "require-ir-toggle: unreadable config refuses to guess false" test $? -ne 0
+  chmod 644 "$FACELOCK_CONFIG_OVERRIDE"
+  cat > "$FACELOCK_CONFIG_OVERRIDE" <<'EOF'
+[security]
+# require_ir = true
+# abort_if_ssh = true
+EOF
+fi
+
 # ---------- has_ir_camera caching ----------
 rm -f "$FACELOCK_STATE_DIR/ir_camera_cache"
 out=$(run status)

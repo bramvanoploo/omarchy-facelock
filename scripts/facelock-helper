@@ -49,30 +49,49 @@ check_installed() {
 }
 
 get_require_ir() {
-  local cfg
+  local cfg cfg_dir parent_dir
   cfg=$(_ro_config_file)
-  if [[ -r "$cfg" ]]; then
+  cfg_dir=$(dirname "$cfg")
+  parent_dir=$(dirname "$cfg_dir")
+  if [[ -f "$cfg" && -r "$cfg" ]]; then
     local line val="true" current_section=""
-    while IFS= read -r line || [[ -n "$line" ]]; do
-      line="${line%%#*}"
-      line="${line#"${line%%[![:space:]]*}"}"
-      line="${line%"${line##*[![:space:]]}"}"
-      if [[ "$line" =~ ^\[\[.*\]\] ]]; then
-        # [[array tables]] end the current section; require_ir inside them is
-        # not the security gate.
-        current_section="__array__"
-      elif [[ "$line" =~ ^\[([a-zA-Z0-9_.-]+)\] ]]; then
-        current_section="${BASH_REMATCH[1]}"
-      elif [[ -z "$current_section" || "$current_section" == "security" ]]; then
-        if [[ "$line" =~ ^require_ir[[:space:]]*=[[:space:]]*(true|false) ]]; then
-          val="${BASH_REMATCH[1]}"
+    if ! {
+      while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%%#*}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        if [[ "$line" =~ ^\[\[.*\]\] ]]; then
+          # [[array tables]] end the current section; require_ir inside them is
+          # not the security gate.
+          current_section="__array__"
+        elif [[ "$line" =~ ^\[([a-zA-Z0-9_.-]+)\] ]]; then
+          current_section="${BASH_REMATCH[1]}"
+        elif [[ -z "$current_section" || "$current_section" == "security" ]]; then
+          if [[ "$line" =~ ^require_ir[[:space:]]*=[[:space:]]*(true|false) ]]; then
+            val="${BASH_REMATCH[1]}"
+          fi
         fi
-      fi
-    done < "$cfg"
+      done
+    } < "$cfg" 2>/dev/null; then
+      echo "unknown"
+      return 0
+    fi
     echo "$val"
     return 0
+  elif [[ -e "$cfg" || -L "$cfg" ]]; then
+    # Config exists (or is a symlink) but cannot be read by this user.
+    echo "unknown"
+    return 0
+  elif [[ -d "$cfg_dir" && -r "$cfg_dir" && -x "$cfg_dir" ]]; then
+    # Directory is readable/searchable and config.toml is genuinely absent.
+    echo "true"
+    return 0
+  elif [[ ! -e "$cfg_dir" && ! -L "$cfg_dir" && -x "$parent_dir" ]]; then
+    # Config directory does not exist yet in a searchable parent directory.
+    echo "true"
+    return 0
   fi
-  echo "true"
+  echo "unknown"
 }
 
 STATE_DIR="${FACELOCK_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/facelock}"
@@ -231,7 +250,13 @@ cmd_status() {
     fi
 
     require_ir=$(get_require_ir)
-    [[ "$require_ir" == "false" ]] && require_ir="false" || require_ir="true"
+    if [[ "$require_ir" == "false" ]]; then
+      require_ir="false"
+    elif [[ "$require_ir" == "true" ]]; then
+      require_ir="true"
+    else
+      require_ir="null"
+    fi
   fi
 
   cat <<EOF
@@ -879,6 +904,8 @@ try:
     backup_path = None
     stage_path = None
     keep_backup = False
+    published = False
+    completed = False
     try:
         if orig is not None:
             backup_path, _backup_sig = write_verified(stage_dir, "backup.toml", orig_bytes, orig_mode, orig_uid, orig_gid, orig_acl)
@@ -890,6 +917,7 @@ try:
             except FileExistsError:
                 sys.stderr.write("Error: %s was created concurrently; refusing to overwrite.\n" % (cfg,))
                 sys.exit(5)
+            published = True
             os.unlink(stage_path)
             stage_path = None
         else:
@@ -901,42 +929,68 @@ try:
                 sys.stderr.write("Error: %s was modified concurrently; refusing to overwrite.\n" % (cfg,))
                 sys.exit(5)
             os.replace(stage_path, cfg)
+            published = True
             stage_path = None
 
-        sync_dir(cfg_dir)
-
+        commit_synced = False
         try:
-            r1 = subprocess.run(["systemctl", "restart", service])
-            r2 = subprocess.run(["systemctl", "is-active", "--quiet", service]) if r1.returncode == 0 else None
-            restart_ok = (r1.returncode == 0 and r2 is not None and r2.returncode == 0)
-        except OSError as sub_err:
-            sys.stderr.write("Error: could not invoke systemctl (%s).\n" % (sub_err,))
+            sync_dir(cfg_dir)
+            commit_synced = True
+        except OSError as sync_err:
+            sys.stderr.write("Error: failed to sync %s after commit (%s); recovering %s.\n" % (cfg_dir, sync_err, cfg))
+
+        if not commit_synced:
             restart_ok = False
+        else:
+            try:
+                r1 = subprocess.run(["systemctl", "restart", service])
+                r2 = subprocess.run(["systemctl", "is-active", "--quiet", service]) if r1.returncode == 0 else None
+                restart_ok = (r1.returncode == 0 and r2 is not None and r2.returncode == 0)
+            except OSError as sub_err:
+                sys.stderr.write("Error: could not invoke systemctl (%s).\n" % (sub_err,))
+                restart_ok = False
 
         if not restart_ok:
-            sys.stderr.write("Error: %s failed to restart cleanly; checking whether %s can be rolled back.\n" % (service, cfg))
+            if commit_synced:
+                sys.stderr.write("Error: %s failed to restart cleanly; checking whether %s can be rolled back.\n" % (service, cfg))
             live = None
             try:
                 live = read_live(cfg)
             except SystemExit:
                 live = None
             if not live_matches_staged(live, new_bytes, staged_sig):
-                sys.stderr.write("Error: %s changed after commit; skipping rollback to preserve newer administrator edit.\n" % (cfg,))
+                if not commit_synced and backup_path is not None:
+                    keep_backup = True
+                    sys.stderr.write("Error: %s changed after commit; skipping rollback to preserve newer administrator edit (backup retained at %s).\n" % (cfg, backup_path))
+                else:
+                    sys.stderr.write("Error: %s changed after commit; skipping rollback to preserve newer administrator edit.\n" % (cfg,))
+                completed = True
                 sys.exit(1)
+            restore_path = None
             try:
                 if orig is None:
                     os.unlink(cfg)
                 else:
-                    os.replace(backup_path, cfg)
-                    backup_path = None
+                    restore_path, _restore_sig = write_verified(stage_dir, "restore.toml", orig_bytes, orig_mode, orig_uid, orig_gid, orig_acl)
+                    os.replace(restore_path, cfg)
+                    restore_path = None
                 sync_dir(cfg_dir)
-                subprocess.run(["systemctl", "restart", service])
+                if commit_synced:
+                    subprocess.run(["systemctl", "restart", service])
+                completed = True
             except Exception as re_err:
                 keep_backup = True
+                if restore_path and os.path.exists(restore_path):
+                    os.unlink(restore_path)
                 sys.stderr.write("Error: rollback failed (%s); backup retained at %s\n" % (re_err, backup_path))
+                completed = True
                 sys.exit(1)
             sys.exit(1)
+        completed = True
     finally:
+        if published and not completed and backup_path and os.path.exists(backup_path):
+            keep_backup = True
+            sys.stderr.write("Error: operation interrupted after publication; backup retained at %s\n" % (backup_path,))
         if stage_path and os.path.exists(stage_path):
             os.unlink(stage_path)
         if not keep_backup:
@@ -1108,8 +1162,11 @@ cmd_set_require_ir() {
     return 1
   fi
 
-  # No-op if require_ir is already at the requested effective value.
-  if [[ "$(get_require_ir)" == "$new_val" ]]; then
+  # Only skip as a no-op when the policy is readable and already matches;
+  # when unreadable ("unknown"), always confirm/update via the authorized helper.
+  local current
+  current=$(get_require_ir)
+  if [[ "$current" != "unknown" && "$current" == "$new_val" ]]; then
     return 0
   fi
 
@@ -1131,6 +1188,10 @@ cmd_set_require_ir() {
 cmd_require_ir_toggle() {
   local current
   current=$(get_require_ir)
+  if [[ "$current" == "unknown" ]]; then
+    echo "Error: cannot read current require_ir policy unprivileged; use 'set-require-ir true' or 'set-require-ir false'." >&2
+    return 1
+  fi
   local new_val="true"
   if [[ "$current" == "true" ]]; then
     new_val="false"

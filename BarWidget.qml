@@ -569,7 +569,7 @@ Panel {
                   id: statusSummaryRight
                   anchors.right: parent.right
                   anchors.verticalCenter: parent.verticalCenter
-                  text: root.status.requireIr ? "IR required" : "RGB allowed"
+                  text: !root.status.requireIrKnown ? "IR policy unknown" : (root.status.requireIr ? "IR required" : "RGB allowed")
                   color: root.dim
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
@@ -596,12 +596,22 @@ Panel {
                 focusable: true
                 width: parent.width
                 text: "Require IR camera"
-                iconText: root.status.requireIr ? "󰄲" : "󰄱"
+                iconText: !root.status.requireIrKnown ? "󰋗" : (root.status.requireIr ? "󰄲" : "󰄱")
                 tooltipText: "Uncheck this option if you don't have an infrared camera but still want to face-unlock. This won't work well in darker environments!"
                 bordered: true
-                selected: root.status.requireIr
+                selected: root.status.requireIrKnown && root.status.requireIr
                 onClicked: {
-                  if (root.status.requireIr) {
+                  if (!root.status.requireIrKnown) {
+                    root.askConfirmation(
+                      "The current require_ir policy in /etc/facelock/config.toml cannot be read without administrator privileges.\n\nDo you want to require an IR camera (enable require_ir)?",
+                      "Enable IR",
+                      function() {
+                        root.runAction("set-require-ir", "true")
+                      },
+                      function() {},
+                      "Cancel"
+                    )
+                  } else if (root.status.requireIr) {
                     root.askConfirmation(
                       "Using a non-IR (regular RGB) camera is less secure because it lacks infrared depth and liveness detection, making it more vulnerable to spoofing (such as photos or digital screens).\n\nAre you sure you want to use a non-IR camera for face unlock?",
                       "Understood",

@@ -47,6 +47,19 @@ check() { # desc expected actual
 rm -f "$cfg"
 check "missing config defaults to true" "true" "$(get_require_ir)"
 
+printf '[security]\nrequire_ir = false\n' >"$cfg"
+chmod 000 "$cfg"
+if [[ $EUID -ne 0 ]]; then
+  check "unreadable config returns unknown" "unknown" "$(get_require_ir)"
+fi
+chmod 644 "$cfg"
+
+chmod 000 "$TMP/etc_facelock"
+if [[ $EUID -ne 0 ]]; then
+  check "unsearchable config dir returns unknown" "unknown" "$(get_require_ir)"
+fi
+chmod 755 "$TMP/etc_facelock"
+
 printf 'require_ir = false\n' >"$cfg"
 check "top-level false is read" "false" "$(get_require_ir)"
 

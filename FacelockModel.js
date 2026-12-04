@@ -13,6 +13,7 @@ function emptyStatus() {
     hyprlockIntegrated: false,
     hyprlockInstalled: false,
     requireIr: true,
+    requireIrKnown: true,
     hasIrCamera: false,
     lockExplorerInstalled: false,
     lockExplorerEnabled: false,
@@ -46,7 +47,16 @@ function parseStatus(raw) {
     base.daemonRunning = Boolean(parsed.daemonRunning)
     base.hyprlockIntegrated = Boolean(parsed.hyprlockIntegrated)
     base.hyprlockInstalled = Boolean(parsed.hyprlockInstalled)
-    base.requireIr = parsed.requireIr !== undefined ? Boolean(parsed.requireIr) : true
+    if (parsed.requireIr === null) {
+      base.requireIr = true
+      base.requireIrKnown = false
+    } else if (parsed.requireIr !== undefined) {
+      base.requireIr = Boolean(parsed.requireIr)
+      base.requireIrKnown = true
+    } else {
+      base.requireIr = true
+      base.requireIrKnown = true
+    }
     base.hasIrCamera = parsed.hasIrCamera !== undefined ? Boolean(parsed.hasIrCamera) : false
     base.lockExplorerInstalled = Boolean(parsed.lockExplorerInstalled)
     base.lockExplorerEnabled = Boolean(parsed.lockExplorerEnabled)
