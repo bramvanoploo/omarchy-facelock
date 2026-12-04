@@ -62,28 +62,16 @@ omarchy plugin update bramvanoploo.omarchy-facelock --yes
 omarchy plugin remove bramvanoploo.omarchy-facelock --yes
 ```
 
-## The IR toggle and its root helper
+## The IR camera setting
 
-The bar's IR camera setting writes to root-owned
-`/etc/facelock/config.toml` through a helper installed at
-`/usr/local/libexec/omarchy-facelock-set-ir`. The Setup Wizard installs it from
-the published release fetched from this plugin's upstream over HTTPS - never from
-the checkout, which is user-writable - and records the accepted digest in
-`/etc/omarchy-facelock/root-helpers.sha256`. That record is what keeps the
-root-owned helper bound to the release that was set up: if a later install
-disagrees with it (a moved tag, a downgrade, a tampered checkout), it is refused
-and the existing helper is left alone.
-
-After a legitimate plugin update that changes the helper, accept the new release
-deliberately:
-
-```bash
-sudo rm /etc/omarchy-facelock/root-helpers.sha256
-```
-
-Then open the Facelock panel in the bar and run **Setup** again (or run
-`~/.config/omarchy/plugins/bramvanoploo.omarchy-facelock/scripts/facelock-helper do-setup`
-in a terminal).
+`/etc/facelock/config.toml` is root-owned, so toggling **IR Camera** in the bar
+opens a terminal you can see and authenticate in. The plugin itself never runs
+as root: the new TOML is validated and staged by an ordinary user command, and
+the only privileged steps are fixed system commands (`sudo install`,
+`sudo systemctl restart facelock-daemon.service`) given fixed arguments — the
+same shape as Setup, Enroll and Uninstall. The plugin installs no helper and
+nothing else that root executes; Setup also cleans up the helper that early
+1.2.2 review candidates left behind.
 
 ## Development
 
@@ -92,8 +80,7 @@ Run the test suites (helper backend + QML model):
 ```bash
 bash tests/helper-test.sh      # sandboxed script tests, fake PATH/stubs
 bash tests/require-ir-test.sh
-bash tests/set-ir-helper-test.sh      # root-owned IR helper (TOML + restart)
-bash tests/root-helper-install-test.sh # installs helper from the upstream release tag
+bash tests/require-ir-edit-test.sh  # TOML editing + daemon restart verification
 QT_QPA_PLATFORM=offscreen qmltestrunner -input tests
 ```
 

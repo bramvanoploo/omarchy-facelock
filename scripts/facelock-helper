@@ -3,10 +3,11 @@ set -eo pipefail
 
 HELPER_PATH=$(realpath "$0" 2>/dev/null || readlink -f "$0" 2>/dev/null || echo "$0")
 HELPER_DIR=$(dirname "$HELPER_PATH")
-SET_IR_HELPER="${FACELOCK_SET_IR_HELPER:-/usr/local/libexec/omarchy-facelock-set-ir}"
 
 # Path seams for tests/helper-test.sh; unset in production so behavior is
-# identical. Exported because sudo'd/pkexec'd re-invocations need them too.
+# identical. Exported because sudo'd re-invocations need them too. None of
+# them can move a privileged write: the sudo'd paths are fixed literals, and
+# FACELOCK_CONFIG_OVERRIDE only redirects unprivileged, non-sudo test runs.
 export FACELOCK_PAM_DIR="${FACELOCK_PAM_DIR:-/etc/pam.d}"
 export FACELOCK_DATA_DIR="${FACELOCK_DATA_DIR:-/var/lib/facelock}"
 export FACELOCK_SYSTEM_PLUGIN_DIR="${FACELOCK_SYSTEM_PLUGIN_DIR:-/usr/share/omarchy/plugins}"
@@ -489,7 +490,10 @@ do_uninstall() {
   echo "✓ Enrolled faces data removed."
 
   # 7. Remove root-owned IR helper if installed
-  sudo rm -f "$SET_IR_HELPER" 2>/dev/null || true
+  # Leftovers from the self-installing root helper dropped in 1.2.2.
+  sudo rm -f /usr/local/libexec/omarchy-facelock-set-ir 2>/dev/null || true
+  sudo rm -f /etc/omarchy-facelock/root-helpers.sha256 2>/dev/null || true
+  sudo rmdir /etc/omarchy-facelock 2>/dev/null || true
 
   # 8. Clean up user state
   rm -f "$DISMISS_PAM_FILE" "$IR_CACHE_FILE" 2>/dev/null || true
@@ -586,10 +590,21 @@ cmd_edit_config() {
 }
 
 restart_facelock_daemon() {
-  if command -v sudo >/dev/null 2>&1; then
-    sudo systemctl restart facelock-daemon.service 2>/dev/null || true
-  else
-    systemctl restart facelock-daemon.service 2>/dev/null || true
+  # Confirm the daemon actually restarted and is running; a config the daemon
+  # rejects would leave it inactive, so do not report success in that case.
+  # sudo only outside test mode (FACELOCK_CONFIG_OVERRIDE set => unprivileged
+  # direct run, never sudo).
+  local sudo_cmd=""
+  if [[ $EUID -ne 0 && -z "${FACELOCK_CONFIG_OVERRIDE:-}" ]]; then
+    sudo_cmd="sudo"
+  fi
+  if ! $sudo_cmd systemctl restart facelock-daemon.service; then
+    echo "Error: failed to restart facelock-daemon.service." >&2
+    return 1
+  fi
+  if ! systemctl is-active --quiet facelock-daemon.service; then
+    echo "Error: facelock-daemon.service is not active after restart; the config may be invalid." >&2
+    return 1
   fi
 }
 
@@ -600,7 +615,9 @@ do_set_require_ir() {
     return 1
   fi
 
-  # FACELOCK_CONFIG_OVERRIDE points at a test copy; empty in production.
+  # FACELOCK_CONFIG_OVERRIDE points at a test copy; empty in production. When
+  # it is set, no sudo is invoked at all, so it can never redirect a
+  # privileged write; in production the path below is fixed.
   local cfg="${FACELOCK_CONFIG_OVERRIDE:-/etc/facelock/config.toml}"
   local sudo_cmd=""
   if [[ $EUID -ne 0 && -z "${FACELOCK_CONFIG_OVERRIDE:-}" ]]; then
@@ -609,40 +626,93 @@ do_set_require_ir() {
 
   # No-op guards live in cmd_set_require_ir; this function only edits.
 
-  if [[ -L "$cfg" || -d "$cfg" ]]; then
-    echo "Error: $cfg is a symlink or directory. Refusing to modify." >&2
+  local cfg_dir
+  cfg_dir=$(dirname "$cfg")
+  if [[ -L "$cfg" || -d "$cfg" || -L "$cfg_dir" ]]; then
+    echo "Error: $cfg (or its parent) is a symlink or directory. Refusing to modify." >&2
     return 1
   fi
 
+  local tmp ok=1
+  tmp=$(mktemp) || return 1
   if [[ ! -f "$cfg" ]]; then
-    $sudo_cmd mkdir -p "$(dirname "$cfg")"
     if [[ "$new_val" == "false" ]]; then
-      printf '[security]\nrequire_ir = false\n' | $sudo_cmd tee "$cfg" >/dev/null
+      printf '[security]\nrequire_ir = false\n' >"$tmp"
     else
-      printf '[security]\n# require_ir = true\n' | $sudo_cmd tee "$cfg" >/dev/null
-    fi
-    $sudo_cmd chmod 0644 "$cfg" 2>/dev/null || true
-    restart_facelock_daemon
-    return 0
-  fi
-
-  if [[ "$new_val" == "true" ]]; then
-    # Reset require_ir back to default; preserve all other policies (e.g. abort_if_ssh).
-    if grep -qE '^[[:space:]]*require_ir[[:space:]]*=' "$cfg"; then
-      $sudo_cmd sed -i -E "s/^[[:space:]]*require_ir[[:space:]]*=.*/# require_ir = true/" "$cfg"
+      printf '[security]\n# require_ir = true\n' >"$tmp"
     fi
   else
-    # Set require_ir = false; preserve all other policies (e.g. abort_if_ssh).
-    if grep -qE '^[#[:space:]]*require_ir[[:space:]]*=' "$cfg"; then
-      $sudo_cmd sed -i -E "s/^[#[:space:]]*require_ir[[:space:]]*=.*/require_ir = false/" "$cfg"
-    elif grep -qE '^[[:space:]]*\[[[:space:]]*security[[:space:]]*\]' "$cfg"; then
-      $sudo_cmd sed -i -E "/^[[:space:]]*\[[[:space:]]*security[[:space:]]*\]/a require_ir = false" "$cfg"
-    else
-      printf '\n[security]\nrequire_ir = false\n' | $sudo_cmd tee -a "$cfg" >/dev/null
-    fi
+    # Edit the [security] table with a real TOML parser instead of sed: validate
+    # the current file, rewrite only require_ir (header match is
+    # whitespace-tolerant so a differently-spaced [security] table is not
+    # duplicated), re-parse to confirm the edit is valid and took effect, then
+    # stage the result. Any parse or validation failure aborts before $cfg is
+    # touched, and the daemon is not restarted. The staged copy is written by
+    # the ordinary user; only the fixed sudo'd install command below touches
+    # $cfg.
+    python3 - "$cfg" "$new_val" >"$tmp" <<'PY' || ok=0
+import sys, tomllib, re
+
+cfg, new_val = sys.argv[1], sys.argv[2]
+val = new_val == "true"
+wanted = "require_ir = false" if val is False else "# require_ir = true"
+
+with open(cfg, "rb") as f:
+    text = f.read().decode()
+try:
+    tomllib.loads(text)
+except Exception as e:
+    sys.stderr.write("Error: %s is not valid TOML (%s); refusing to edit.\n" % (cfg, e))
+    sys.exit(2)
+
+lines = text.splitlines(keepends=True)
+sec_hdr = re.compile(r"^\s*\[\s*security\s*\]\s*(#.*)?\s*$")
+arr_hdr = re.compile(r"^\s*\[\[")
+any_hdr = re.compile(r"^\s*\[\[?[^\]]+\]\]?\s*(#.*)?\s*$")
+key_ir = re.compile(r"^\s*#?\s*require_ir\s*=")
+
+hdr = next((i for i, l in enumerate(lines)
+            if not arr_hdr.match(l) and sec_hdr.match(l)), None)
+
+if hdr is not None:
+    end = next((i for i in range(hdr + 1, len(lines)) if any_hdr.match(lines[i])), len(lines))
+    seen = False
+    for i in range(hdr + 1, end):
+        if key_ir.match(lines[i]):
+            if not seen:
+                nl = "\n" if lines[i].endswith("\n") else ""
+                lines[i] = wanted + nl
+                seen = True
+            else:
+                lines[i] = "# " + lines[i].lstrip("#").lstrip()
+    if not seen:
+        lines.insert(hdr + 1, wanted + "\n")
+else:
+    sep = "" if not lines or lines[-1].endswith("\n") else "\n"
+    lines.append("%s\n[security]\n%s\n" % (sep, wanted))
+
+newtext = "".join(lines)
+try:
+    reparsed = tomllib.loads(newtext)
+except Exception as e:
+    sys.stderr.write("Error: edited %s would be invalid TOML (%s); aborting.\n" % (cfg, e))
+    sys.exit(3)
+if reparsed.get("security", {}).get("require_ir", True) != val:
+    sys.stderr.write("Error: edit did not set security.require_ir as expected; aborting.\n")
+    sys.exit(4)
+sys.stdout.write(newtext)
+PY
   fi
 
-  $sudo_cmd chmod 0644 "$cfg" 2>/dev/null || true
+  if (( ok )); then
+    [[ -d "$cfg_dir" ]] || $sudo_cmd mkdir -p "$cfg_dir" || ok=0
+    $sudo_cmd install -m 0644 "$tmp" "$cfg" || ok=0
+  fi
+  rm -f "$tmp"
+  if (( ! ok )); then
+    echo "Error: could not update $cfg." >&2
+    return 1
+  fi
 
   restart_facelock_daemon
 }
@@ -733,19 +803,11 @@ do_setup() {
 
   echo "=== Launching Facelock Setup Wizard ==="
   echo ""
-  # Privileged setup step: installs the root-owned IR helper from the release tag
-  # fetched from the plugin's upstream (verified against the checksum pinned in
-  # that tag). Non-fatal for the wizard itself, but the IR toggle stays
-  # unavailable until it succeeds.
-  if ! install_set_ir_helper; then
-    echo "Notice: the root-owned IR helper was not installed, so the IR camera"
-    echo "setting in the bar cannot be changed. Re-run the Setup Wizard with"
-    echo "network access to this plugin's upstream, after installing or updating"
-    echo "it from the marketplace. If the release recorded in"
-    echo "/etc/omarchy-facelock/root-helpers.sha256 no longer matches the new one,"
-    echo "the message says which file to remove first."
-    echo ""
-  fi
+  # Clean up the self-installing root helper that pre-1.2.2 review candidates
+  # left behind; the IR toggle no longer needs any plugin-owned root code.
+  sudo rm -f /usr/local/libexec/omarchy-facelock-set-ir 2>/dev/null || true
+  sudo rm -f /etc/omarchy-facelock/root-helpers.sha256 2>/dev/null || true
+  sudo rmdir /etc/omarchy-facelock 2>/dev/null || true
   sudo facelock setup
 }
 
@@ -808,152 +870,6 @@ cmd_hyprlock_toggle() {
   fi
 }
 
-is_valid_set_ir_helper() {
-  [[ -f "$SET_IR_HELPER" && ! -L "$SET_IR_HELPER" && -x "$SET_IR_HELPER" ]] || return 1
-  if [[ -z "${FACELOCK_SET_IR_HELPER:-}" ]]; then
-    local owner mode
-    owner=$(stat -c %u "$SET_IR_HELPER" 2>/dev/null || echo "")
-    mode=$(stat -c %a "$SET_IR_HELPER" 2>/dev/null || echo "")
-    [[ "$owner" == "0" ]] || return 1
-    # Must not be group- or world-writable (022)
-    (( (8#${mode:-777} & 8#022) == 0 )) || return 1
-  fi
-  return 0
-}
-
-# Canonical upstream of this plugin. Deliberately a constant: it is not taken from
-# the checkout, from the manifest, or from the environment.
-SET_IR_UPSTREAM_URL="https://github.com/bramvanoploo/omarchy-facelock"
-
-# Everything in the plugin checkout is user-writable - working tree, git objects,
-# refs and .git/config - so nothing inside it can vouch for code that later runs
-# as root: a planted helper and a matching digest can agree without either one
-# being the reviewed release. Take both from the release tag fetched over HTTPS
-# from the canonical upstream instead, into a throwaway repository created with
-# the user's and system's git config ignored (so a url.<base>.insteadOf rewrite
-# cannot redirect the fetch).
-#
-# That fetch only stages bytes. Reading the pinned digest, extracting the helper,
-# comparing it against the root-owned record and installing it all happen inside
-# one elevated step, so no user-writable file is ever verified and then re-opened
-# for copying, and the record that decides what is acceptable lives in
-# /etc/omarchy-facelock/root-helpers.sha256 - root-owned, so neither a later tag
-# move, nor a downgrade to some other published release, nor a tampered checkout
-# can install different root code unnoticed.
-# shortcut: trust on first use, anchored on the upstream account plus TLS. The
-# first Setup Wizard run records the release the marketplace has just reviewed,
-# because the marketplace ships no signing key for a plugin to verify against.
-# With such a key, verify a detached signature instead of recording a digest; to
-# bind the helper even more closely, ship it in the packaged facelock CLI (which
-# pacman already authenticates) and drop this install path entirely.
-install_set_ir_helper() {
-  local helper_rel="scripts/facelock-set-ir"
-  local sums_rel="scripts/root-helpers.sha256"
-  local root="$(dirname "$HELPER_DIR")"
-  local version ref repo rc=1 elevated=()
-  if ! command -v git >/dev/null 2>&1; then
-    echo "Error: git is required to install the IR helper from the reviewed release." >&2
-    return 1
-  fi
-  # The version in the checkout only selects which upstream tag to fetch; the
-  # root-owned record decides whether the bytes are acceptable. A tampered value
-  # can at worst offer another published release, which the record refuses, and
-  # anything that is not a plain x.y.z version is refused outright.
-  version=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-    "$root/manifest.json" 2>/dev/null | head -n1)
-  if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    echo "Error: no release version found in $root/manifest.json; refusing to install the IR helper." >&2
-    return 1
-  fi
-  ref="refs/tags/v$version"
-  repo=$(mktemp -d "${TMPDIR:-/tmp}/facelock-release.XXXXXX") || return 1
-  if git init -q --bare "$repo/upstream" &&
-     GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null HOME="$repo" \
-       git -C "$repo/upstream" fetch -q --no-tags "$SET_IR_UPSTREAM_URL" "+$ref:$ref"
-  then
-    [[ $EUID -eq 0 ]] || elevated=(sudo)
-    # && / || rather than a bare call plus rc=$?: the script runs under
-    # set -e, which would exit before the temporary repository is cleaned up.
-    "${elevated[@]}" sh -s -- "$repo/upstream" "$SET_IR_HELPER" "$ref" \
-      "$helper_rel" "$sums_rel" <<'EOS' && rc=0 || rc=1
-up=$1; dest=$2; ref=$3; helper=$4; sums=$5
-# Elevated context: this is where the expectations are read and the bytes are
-# produced, so nothing that an ordinary user can rewrite is trusted and then
-# copied. sudo clears the environment, and a real root run always uses the
-# system record; the override exists only for tests without root.
-policy=/etc/omarchy-facelock/root-helpers.sha256
-if [ "$(id -u)" != 0 ] && [ -n "${FACELOCK_ROOT_POLICY_OVERRIDE:-}" ]; then
-  policy=$FACELOCK_ROOT_POLICY_OVERRIDE
-fi
-want=$(git -C "$up" show "$ref:$sums" 2>/dev/null |
-  awk -v p="$helper" '$2 == p { print $1; exit }')
-if [ -z "$want" ]; then
-  echo "Error: no reviewed-release checksum for $helper in $ref; refusing to install the IR helper." >&2
-  exit 1
-fi
-stage=$(mktemp) || exit 1
-if ! git -C "$up" cat-file blob "$ref:$helper" >"$stage" 2>/dev/null; then
-  echo "Error: $helper is not in $ref; refusing to install the IR helper." >&2
-  rm -f "$stage"
-  exit 1
-fi
-got=$(sha256sum "$stage" | awk '{ print $1 }')
-if [ "$got" != "$want" ]; then
-  echo "Error: IR helper does not match the reviewed release digest pinned in $ref; refusing to install it as root." >&2
-  rm -f "$stage"
-  exit 1
-fi
-recorded=$( [ -f "$policy" ] && awk -v p="$helper" '$2 == p { print $1; exit }' "$policy" )
-if [ -n "$recorded" ]; then
-  if [ "$recorded" != "$got" ]; then
-    echo "Error: refusing to install an IR helper that differs from the release recorded in $policy." >&2
-    echo "  recorded: $recorded" >&2
-    echo "  offered:  $got from $ref" >&2
-    echo "If this release is expected, remove the record and re-run the Setup Wizard:" >&2
-    echo "  sudo rm $policy" >&2
-    rm -f "$stage"
-    exit 1
-  fi
-else
-  commit=$(git -C "$up" rev-parse "$ref^{commit}" 2>/dev/null)
-  umask 022
-  mkdir -p "$(dirname "$policy")" &&
-    { echo "# Helper installed as root by the Facelock Setup Wizard."
-      echo "# A root install is only accepted when it matches these digests; remove"
-      echo "# this file with sudo to accept a different release."
-      echo "# Recorded from $ref at commit $commit."
-      printf '%s  %s\n' "$got" "$helper"; } >"$policy" || {
-      echo "Error: could not record the installed helper in $policy." >&2
-      rm -f "$stage"
-      exit 1
-    }
-fi
-if [ "$(id -u)" = 0 ]; then
-  install -D -o root -g root -m 0755 "$stage" "$dest"
-else
-  install -D -m 0755 "$stage" "$dest"
-fi
-if [ $? -ne 0 ]; then
-  echo "Error: could not install the IR helper to $dest." >&2
-  rm -f "$stage"
-  exit 1
-fi
-rm -f "$stage"
-# Verify the bytes that are now on disk, inside the same elevated step.
-if [ "$(sha256sum "$dest" 2>/dev/null | awk '{ print $1 }')" != "$got" ]; then
-  echo "Error: the installed IR helper does not match the reviewed release; removing it." >&2
-  rm -f "$dest"
-  exit 1
-fi
-exit 0
-EOS
-  else
-    echo "Error: could not fetch $ref from $SET_IR_UPSTREAM_URL; refusing to install the IR helper. This step needs network access to the plugin's upstream." >&2
-  fi
-  rm -rf "$repo"
-  return $rc
-}
-
 cmd_set_require_ir() {
   local new_val="${1:-true}"
   if [[ "$new_val" != "true" && "$new_val" != "false" ]]; then
@@ -972,25 +888,12 @@ cmd_set_require_ir() {
     return $?
   fi
 
-  if is_valid_set_ir_helper; then
-    # Desktop polkit agent prompt via pkexec using only the root-owned helper
-    if command -v pkexec >/dev/null 2>&1; then
-      if pkexec "$SET_IR_HELPER" "$new_val" 2>/dev/null; then
-        return 0
-      fi
-    fi
-
-    # Terminal presentation fallback using only the root-owned helper
-    launch_terminal "echo 'Updating require_ir in /etc/facelock/config.toml...'; sudo '$SET_IR_HELPER' $new_val && echo '✓ require_ir set to $new_val' && sleep 1"
-    return 0
-  fi
-
-  # Root-owned helper is missing, not root-owned, or group/world-writable.
-  # Never install or run helper code from the user-writable checkout as root.
-  # A separate privileged setup step installs it from the verified source.
-  echo "Error: the root-owned IR helper is not installed. Run the Setup Wizard once to install it from the verified source, then toggle the IR setting again." >&2
-  launch_terminal "echo 'The IR setting needs the root-owned helper installed by the Setup Wizard.'; echo 'Open the plugin menu and run Setup once, then try the IR toggle again.'; sleep 6"
-  return 1
+  # /etc/facelock/config.toml is root-owned, but the plugin never runs as root
+  # and installs nothing that root executes. The edit runs in a terminal the
+  # user launches and watches, where the only privileged commands are sudo'd
+  # system binaries given fixed arguments (install, systemctl). This is the
+  # same shape as Setup, Enroll, Edit-config and Uninstall.
+  launch_terminal "bash '$HELPER_PATH' do-set-require-ir $new_val"
 }
 
 cmd_require_ir_toggle() {
@@ -1121,9 +1024,6 @@ case "${1:-status}" in
   do-set-require-ir)
     shift
     do_set_require_ir "$@"
-    ;;
-  install-set-ir-helper)
-    install_set_ir_helper
     ;;
   run)
     shift

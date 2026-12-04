@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# Tests the root-owned IR helper scripts/facelock-set-ir: TOML parse/validate,
-# no duplicate [security] table (whitespace-tolerant), policy preservation,
-# and non-zero exit when the daemon restart is not confirmed.
-# Run: bash tests/set-ir-helper-test.sh
+# Tests the require_ir editor do_set_require_ir in scripts/facelock-helper:
+# TOML parse/validate, no duplicate [security] table (whitespace-tolerant),
+# policy preservation, and non-zero exit when the daemon restart is not
+# confirmed. It runs unprivileged against FACELOCK_CONFIG_OVERRIDE, exactly
+# like the unprivileged half of the real flow; the sudo'd install/systemctl
+# side is exercised via stubs in tests/helper-test.sh.
+# Run: bash tests/require-ir-edit-test.sh
 set -u
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
-HELPER="$HERE/scripts/facelock-set-ir"
 
 fail=0
 check() { # desc expected actual
@@ -41,9 +43,19 @@ export FACELOCK_CONFIG_OVERRIDE="$cfg"
 # Count bare [security] tables (ignores [[security]] and [security.foo]).
 sec_count() { grep -cE '^[[:space:]]*\[[[:space:]]*security[[:space:]]*\]' "$cfg"; }
 
-run() { # val -> sets $rc
-  STUB_RESTART_RC="${STUB_RESTART_RC:-0}" STUB_ISACTIVE_RC="${STUB_ISACTIVE_RC:-0}" \
-    bash "$HELPER" "$1" >/dev/null 2>&1
+# The editor lives in scripts/facelock-helper; source it and call the
+# function the same way the do-set-require-ir dispatch does. With
+# FACELOCK_CONFIG_OVERRIDE set the run never invokes sudo, and the systemctl
+# stub above intercepts the restart.
+# shellcheck source=../scripts/facelock-helper
+source "$HERE/scripts/facelock-helper"
+set +e
+
+run() { # val -> sets $rc; callers may pre-set STUB_RESTART_RC / STUB_ISACTIVE_RC
+  local rrc="${STUB_RESTART_RC:-0}" arc="${STUB_ISACTIVE_RC:-0}"
+  unset STUB_RESTART_RC STUB_ISACTIVE_RC
+  ( export STUB_RESTART_RC="$rrc" STUB_ISACTIVE_RC="$arc"
+    do_set_require_ir "$1" ) >/dev/null 2>&1
   rc=$?
 }
 

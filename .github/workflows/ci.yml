@@ -17,16 +17,13 @@ jobs:
             qml6-module-qtquick-window qml6-module-qtqml-workerscript qml6-module-qtqml-models
 
       - name: Shell syntax check
-        run: bash -n scripts/facelock-helper scripts/facelock-set-ir tests/*.sh
+        run: bash -n scripts/facelock-helper tests/*.sh
 
       - name: require_ir TOML parser tests
         run: bash tests/require-ir-test.sh
 
-      - name: root-owned IR helper tests
-        run: bash tests/set-ir-helper-test.sh
-
-      - name: reviewed-release helper install tests
-        run: bash tests/root-helper-install-test.sh
+      - name: require_ir editor tests
+        run: bash tests/require-ir-edit-test.sh
 
       - name: facelock-helper behavior tests
         run: bash tests/helper-test.sh

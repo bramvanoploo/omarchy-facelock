@@ -37,7 +37,7 @@ mkdir -p "$HOME/.config/omarchy"
 # never leak in even when a stub is removed mid-test.
 mkdir -p "$T/minbin"
 for c in bash env awk sed grep cat rm mv ln touch chmod mkdir rmdir mktemp \
-         tee sha256sum stat sleep timeout setsid cut basename dirname realpath jq head wc python3; do
+         tee sha256sum stat sleep timeout setsid cut basename dirname realpath jq head wc python3 install; do
   src=$(command -v "$c") || { printf 'missing coreutil: %s\n' "$c" >&2; exit 1; }
   ln -s "$src" "$T/minbin/$c"
 done
@@ -51,9 +51,6 @@ export FACELOCK_SYSTEM_PLUGIN_DIR=$T/sysplugins
 export FACELOCK_STATE_DIR=$T/state
 export FACELOCK_CONFIG_OVERRIDE=$T/config.toml
 export FACELOCK_BIN=$T/no-facelock-here
-cp "$(cd "$HERE/.." && pwd)/scripts/facelock-set-ir" "$T/facelock-set-ir"
-chmod +x "$T/facelock-set-ir"
-export FACELOCK_SET_IR_HELPER="$T/facelock-set-ir"
 unset HYPRLAND_INSTANCE_SIGNATURE SUDO_USER
 export PATH="$BIN:$T/minbin"
 
@@ -302,42 +299,47 @@ rm -f "$FACELOCK_STATE_DIR/dismiss_lock_explorer_pam"
 run dismiss-lock-explorer-pam
 check "dismiss-lock-explorer-pam creates state file" test -f "$FACELOCK_STATE_DIR/dismiss_lock_explorer_pam"
 
-# ---------- require_ir toggle round trip (pkexec path) ----------
+# ---------- require_ir toggle round trip (visible terminal path) ----------
 cat > "$FACELOCK_CONFIG_OVERRIDE" <<'EOF'
 [security]
 # require_ir = true
 abort_if_ssh = true
 EOF
 : > "$CALLS"
+: > "$TERMS"
 run require-ir-toggle
+sleep 0.4  # launch_terminal backgrounds the terminal stub
+check "require-ir-toggle: opens terminal running do-set-require-ir false" grep -q "do-set-require-ir false" "$TERMS"
+check "require-ir-toggle: never pkexecs" bash -c "! grep -q '^pkexec ' '$CALLS'"
+# Simulate what the terminal runs; this is the only way the edit happens.
+run do-set-require-ir false
 check "require-ir-toggle: default -> require_ir = false" grep -qE '^require_ir = false$' "$FACELOCK_CONFIG_OVERRIDE"
 check "require-ir-toggle: preserves abort_if_ssh = true" grep -qE '^abort_if_ssh = true$' "$FACELOCK_CONFIG_OVERRIDE"
-check "require-ir-toggle: pkexec runs scoped helper directly" grep -q "^pkexec $FACELOCK_SET_IR_HELPER false$" "$CALLS"
 check "require-ir-toggle: daemon restart issued" grep -q 'systemctl restart facelock-daemon.service' "$CALLS"
 
 run require-ir-toggle
+sleep 0.4
+check "require-ir-toggle: back to default names true in terminal" grep -q "do-set-require-ir true" "$TERMS"
+run do-set-require-ir true
 check "require-ir-toggle: back to default comments require_ir" grep -qE '^# require_ir = true$' "$FACELOCK_CONFIG_OVERRIDE"
 check "require-ir-toggle: back to default preserves abort_if_ssh = true" grep -qE '^abort_if_ssh = true$' "$FACELOCK_CONFIG_OVERRIDE"
 
 run set-require-ir maybe 2>/dev/null
 check "set-require-ir: invalid value rejected" test $? -ne 0
 
-"$FACELOCK_SET_IR_HELPER" maybe 2>/dev/null
-check "facelock-set-ir: invalid value rejected" test $? -ne 0
-
 FACELOCK_CONFIG_OVERRIDE=$T/fresh.toml run do-set-require-ir false
 check "do-set-require-ir: creates config without abort_if_ssh" \
   bash -c "grep -q 'require_ir = false' '$T/fresh.toml' && ! grep -q 'abort_if_ssh' '$T/fresh.toml'"
 
-# Missing root-owned helper: refuse and point at verified setup (never install
-# or run a helper from the user-writable checkout, never pkexec).
-: > "$TERMS"
-: > "$CALLS"
-FACELOCK_SET_IR_HELPER="$T/missing-set-ir" run set-require-ir false; rc=$?; sleep 0.4
-check "set-require-ir: missing helper exits non-zero" test "$rc" -ne 0
-check "set-require-ir: missing helper does not install from checkout" bash -c "! grep -q 'install -D -o root' '$TERMS'"
-check "set-require-ir: missing helper does not invoke pkexec" bash -c "! grep -q '^pkexec ' '$CALLS'"
-check "set-require-ir: missing helper points at Setup" grep -qi 'setup' "$TERMS"
+# Shape guards for the security review: the plugin must never ship or install
+# code that runs as root, and no environment seam may pick a privileged path.
+# The self-installing root helper (facelock-set-ir, root-helpers.sha256,
+# install_set_ir_helper, FACELOCK_SET_IR_HELPER, pkexec) was removed entirely.
+check "no root-executed helper script ships in the plugin" test ! -e "$HERE/../scripts/facelock-set-ir"
+check "no root-helpers digest ships in the plugin" test ! -e "$HERE/../scripts/root-helpers.sha256"
+check "helper never invokes pkexec" bash -c "! grep -q 'pkexec' '$HELPER'"
+check "helper has no privileged-path env seam" bash -c "! grep -qE 'FACELOCK_SET_IR_HELPER|FACELOCK_ROOT_POLICY_OVERRIDE|install_set_ir_helper' '$HELPER'"
+check "helper never installs root code" bash -c "! grep -q 'install -D' '$HELPER'"
 
 # ---------- install lock face PAM ----------
 rm -f "$FACELOCK_PAM_DIR/omarchy-lock-face"
