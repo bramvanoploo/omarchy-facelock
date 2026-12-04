@@ -2,20 +2,40 @@
 set -eo pipefail
 
 HELPER_PATH=$(realpath "$0" 2>/dev/null || readlink -f "$0" 2>/dev/null || echo "$0")
-HELPER_DIR=$(dirname "$HELPER_PATH")
 
-# Path seams for tests/helper-test.sh; unset in production so behavior is
-# identical. Exported because sudo'd re-invocations need them too. None of
-# them can move a privileged write: the sudo'd paths are fixed literals, and
-# FACELOCK_CONFIG_OVERRIDE only redirects unprivileged, non-sudo test runs.
-export FACELOCK_PAM_DIR="${FACELOCK_PAM_DIR:-/etc/pam.d}"
-export FACELOCK_DATA_DIR="${FACELOCK_DATA_DIR:-/var/lib/facelock}"
-export FACELOCK_SYSTEM_PLUGIN_DIR="${FACELOCK_SYSTEM_PLUGIN_DIR:-/usr/share/omarchy/plugins}"
-CONFIG_FILE="${FACELOCK_CONFIG_OVERRIDE:-/etc/facelock/config.toml}"
-PAM_DIR="$FACELOCK_PAM_DIR"
+# Read-only path helpers for unprivileged status/config queries. Only honored
+# when EUID != 0; privileged write/delete/edit operations below hardcode the
+# fixed /etc and /var production literals and never consult these overrides.
+_ro_pam_dir() {
+  if [[ $EUID -ne 0 && -n "${FACELOCK_PAM_DIR:-}" ]]; then
+    printf '%s\n' "$FACELOCK_PAM_DIR"
+  else
+    printf '%s\n' "/etc/pam.d"
+  fi
+}
+
+_ro_config_file() {
+  if [[ $EUID -ne 0 && -n "${FACELOCK_CONFIG_OVERRIDE:-}" ]]; then
+    printf '%s\n' "$FACELOCK_CONFIG_OVERRIDE"
+  else
+    printf '%s\n' "/etc/facelock/config.toml"
+  fi
+}
+
+_ro_system_plugin_dir() {
+  if [[ $EUID -ne 0 && -n "${FACELOCK_SYSTEM_PLUGIN_DIR:-}" ]]; then
+    printf '%s\n' "$FACELOCK_SYSTEM_PLUGIN_DIR"
+  else
+    printf '%s\n' "/usr/share/omarchy/plugins"
+  fi
+}
 
 check_installed() {
-  if ! command -v facelock >/dev/null 2>&1 && [[ ! -x "${FACELOCK_BIN:-/usr/bin/facelock}" ]]; then
+  local bin_fallback="/usr/bin/facelock"
+  if [[ $EUID -ne 0 && -n "${FACELOCK_BIN:-}" ]]; then
+    bin_fallback="$FACELOCK_BIN"
+  fi
+  if ! command -v facelock >/dev/null 2>&1 && [[ ! -x "$bin_fallback" ]]; then
     return 1
   fi
   local pkg
@@ -29,7 +49,8 @@ check_installed() {
 }
 
 get_require_ir() {
-  local cfg="${FACELOCK_CONFIG_OVERRIDE:-/etc/facelock/config.toml}"
+  local cfg
+  cfg=$(_ro_config_file)
   if [[ -r "$cfg" ]]; then
     local line val="true" current_section=""
     while IFS= read -r line || [[ -n "$line" ]]; do
@@ -59,7 +80,9 @@ DISMISS_PAM_FILE="$STATE_DIR/dismiss_lock_explorer_pam"
 IR_CACHE_FILE="$STATE_DIR/ir_camera_cache"
 
 is_lock_explorer_installed() {
-  [[ -d "$HOME/.config/omarchy/plugins/io.github.sirjul1337.lock-explorer" || -d "$FACELOCK_SYSTEM_PLUGIN_DIR/io.github.sirjul1337.lock-explorer" ]]
+  local sys_plugin_dir
+  sys_plugin_dir=$(_ro_system_plugin_dir)
+  [[ -d "$HOME/.config/omarchy/plugins/io.github.sirjul1337.lock-explorer" || -d "$sys_plugin_dir/io.github.sirjul1337.lock-explorer" ]]
 }
 
 is_lock_explorer_enabled() {
@@ -102,7 +125,9 @@ cmd_dismiss_lock_explorer_pam() {
 }
 
 is_lock_face_pam_installed() {
-  [[ -f "$PAM_DIR/omarchy-lock-face" ]]
+  local pam_dir
+  pam_dir=$(_ro_pam_dir)
+  [[ -f "$pam_dir/omarchy-lock-face" ]]
 }
 
 has_ir_camera_cached() {
@@ -171,7 +196,9 @@ cmd_status() {
     version="${version//\"/}"
     package="${package//\"/}"
 
-    if [[ -f "$CONFIG_FILE" ]]; then
+    local cfg
+    cfg=$(_ro_config_file)
+    if [[ -f "$cfg" ]]; then
       configured=true
     fi
 
@@ -195,9 +222,11 @@ cmd_status() {
       daemon_running=true
     fi
 
+    local pam_dir
+    pam_dir=$(_ro_pam_dir)
     if timeout 1.5s facelock hyprlock status 2>/dev/null | grep -iq "enabled"; then
       hyprlock_integrated=true
-    elif grep -qs "pam_facelock" "$PAM_DIR/hyprlock" 2>/dev/null; then
+    elif grep -qs "pam_facelock" "$pam_dir/hyprlock" 2>/dev/null; then
       hyprlock_integrated=true
     fi
 
@@ -305,37 +334,31 @@ do_install() {
 }
 
 cmd_install() {
-  launch_terminal "bash '$HELPER_PATH' do-install"
+  local escaped_helper
+  printf -v escaped_helper '%q' "$HELPER_PATH"
+  launch_terminal "bash $escaped_helper do-install"
 }
 
 do_install_lock_face_pam() {
-  local target="$PAM_DIR/omarchy-lock-face"
   echo "=== Install Lock Screen Support ==="
   echo ""
-  echo "Setting up $target for Lock Screen Explorer..."
+  echo "Setting up /etc/pam.d/omarchy-lock-face for Lock Screen Explorer..."
 
-  # Pre-check: Reject if target is a symlink or directory
-  if [[ -L "$target" || -d "$target" ]]; then
-    echo "Error: Destination $target is a symlink or directory. Refusing to write." >&2
-    sleep 2
-    return 1
-  fi
-
-  local sudo_cmd=""
+  local sudo_cmd=()
   if [[ $EUID -ne 0 ]]; then
-    sudo_cmd="sudo"
+    sudo_cmd=(sudo)
   fi
 
-  # Perform update from a root-owned staging area directly inside root-restricted /etc/pam.d
-  # and atomically replace destination with no-follow semantics (-T).
-  if $sudo_cmd bash -c '
+  # Perform all checks and atomic replacement under privilege against the
+  # hardcoded production path inside root-restricted /etc/pam.d.
+  if "${sudo_cmd[@]}" bash -c '
     set -eo pipefail
-    target="${FACELOCK_PAM_DIR:-/etc/pam.d}/omarchy-lock-face"
+    target="/etc/pam.d/omarchy-lock-face"
     if [[ -L "$target" || -d "$target" ]]; then
-      echo "Error: $target is a symlink or directory" >&2
+      echo "Error: Destination $target is a symlink or directory. Refusing to write." >&2
       exit 1
     fi
-    stage_file=$(mktemp -p "$(dirname "$target")" .omarchy-lock-face.tmp.XXXXXX)
+    stage_file=$(mktemp -p /etc/pam.d .omarchy-lock-face.tmp.XXXXXX)
     trap '\''rm -f "$stage_file"'\'' EXIT INT TERM
     chmod 0644 "$stage_file"
     if [[ $EUID -eq 0 ]]; then chown root:root "$stage_file"; fi
@@ -349,16 +372,12 @@ EOF
     mv -T "$stage_file" "$target"
   '; then
     echo ""
-    echo "✓ Successfully installed $target"
+    echo "✓ Successfully installed /etc/pam.d/omarchy-lock-face"
     echo ""
     echo "Checking facelock-daemon.service..."
     if ! systemctl is-active --quiet facelock-daemon.service 2>/dev/null; then
       echo "facelock-daemon.service is not running. Starting and enabling service..."
-      if [[ $EUID -eq 0 ]]; then
-        systemctl enable --now facelock-daemon.service
-      else
-        sudo systemctl enable --now facelock-daemon.service
-      fi
+      "${sudo_cmd[@]}" systemctl enable --now facelock-daemon.service
       echo "✓ Started and enabled facelock-daemon.service."
     else
       echo "✓ facelock-daemon.service is already running."
@@ -369,56 +388,71 @@ EOF
     return 0
   else
     echo ""
-    echo "Error: Failed to install $target"
+    echo "Error: Failed to install /etc/pam.d/omarchy-lock-face" >&2
     sleep 2
     return 1
   fi
 }
 
 cmd_install_lock_face_pam() {
-  launch_terminal "bash '$HELPER_PATH' do-install-lock-face-pam"
+  local escaped_helper
+  printf -v escaped_helper '%q' "$HELPER_PATH"
+  launch_terminal "bash $escaped_helper do-install-lock-face-pam"
 }
 
 do_remove_lock_face_pam() {
-  local target="$PAM_DIR/omarchy-lock-face"
   echo "=== Remove Lock Screen Support ==="
   echo ""
 
-  if [[ -e "$target" || -L "$target" ]]; then
-    echo "Removing $target..."
-    local sudo_cmd=""
-    if [[ $EUID -ne 0 ]]; then
-      sudo_cmd="sudo"
-    fi
-    if $sudo_cmd rm -f "$target"; then
+  local sudo_cmd=()
+  if [[ $EUID -ne 0 ]]; then
+    sudo_cmd=(sudo)
+  fi
+
+  if "${sudo_cmd[@]}" bash -c '
+    set -eo pipefail
+    target="/etc/pam.d/omarchy-lock-face"
+    if [[ -e "$target" || -L "$target" ]]; then
+      echo "Removing $target..."
+      rm -f "$target"
       echo "✓ Lock screen support removed ($target deleted)."
-      sleep 1
-      return 0
     else
-      echo "Error: Failed to remove $target"
-      sleep 2
-      return 1
+      echo "Notice: $target does not exist."
     fi
-  else
-    echo "Notice: $target does not exist."
+  '; then
     sleep 1
     return 0
+  else
+    echo "Error: Failed to remove /etc/pam.d/omarchy-lock-face" >&2
+    sleep 2
+    return 1
   fi
 }
 
 cmd_remove_lock_face_pam() {
-  launch_terminal "bash '$HELPER_PATH' do-remove-lock-face-pam"
+  local escaped_helper
+  printf -v escaped_helper '%q' "$HELPER_PATH"
+  launch_terminal "bash $escaped_helper do-remove-lock-face-pam"
 }
 
 do_uninstall() {
   echo "=== Uninstall Facelock ==="
   echo ""
 
+  local sudo_cmd=()
+  if [[ $EUID -ne 0 ]]; then
+    sudo_cmd=(sudo)
+  fi
+
   # 1. Clear all enrolled face models before starting the uninstall
   if command -v facelock >/dev/null 2>&1; then
     echo "Clearing all enrolled face models..."
     local target_user="${SUDO_USER:-${USER:-$(id -un)}}"
-    sudo facelock clear -u "$target_user" -y 2>/dev/null || sudo facelock clear -y 2>/dev/null || true
+    if [[ "$target_user" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+      "${sudo_cmd[@]}" facelock clear -u "$target_user" -y 2>/dev/null || "${sudo_cmd[@]}" facelock clear -y 2>/dev/null || true
+    else
+      "${sudo_cmd[@]}" facelock clear -y 2>/dev/null || true
+    fi
     echo "✓ Enrolled face models cleared."
     echo ""
   fi
@@ -427,39 +461,43 @@ do_uninstall() {
   if command -v facelock >/dev/null 2>&1; then
     if facelock hyprlock status 2>/dev/null | grep -iq "enabled"; then
       echo "Disabling Facelock in Hyprlock..."
-      sudo facelock hyprlock disable 2>/dev/null || true
+      "${sudo_cmd[@]}" facelock hyprlock disable 2>/dev/null || true
     fi
   fi
 
   # 3. Stop and disable daemon if active
   if systemctl is-active --quiet facelock-daemon.service 2>/dev/null || systemctl is-enabled --quiet facelock-daemon.service 2>/dev/null; then
     echo "Stopping and disabling facelock daemon..."
-    sudo systemctl disable --now facelock-daemon.service 2>/dev/null || true
+    "${sudo_cmd[@]}" systemctl disable --now facelock-daemon.service 2>/dev/null || true
   elif systemctl is-active --quiet facelock 2>/dev/null || systemctl is-enabled --quiet facelock 2>/dev/null; then
     echo "Stopping and disabling facelock daemon..."
-    sudo systemctl disable --now facelock 2>/dev/null || true
+    "${sudo_cmd[@]}" systemctl disable --now facelock 2>/dev/null || true
   fi
 
-  # 4. Remove Facelock from PAM service files
+  # 4. Remove Facelock from PAM service files (fixed production paths inside
+  # the privileged block; never reads caller-overridable directories).
   local pam_failed=0
-  if [[ -f "$PAM_DIR/omarchy-lock-face" ]]; then
-    if ! sudo rm -f "$PAM_DIR/omarchy-lock-face"; then
-      pam_failed=1
+  echo "Removing Facelock PAM configuration..."
+  if ! "${sudo_cmd[@]}" bash -c '
+    set -uo pipefail
+    failed=0
+    if [[ -e /etc/pam.d/omarchy-lock-face || -L /etc/pam.d/omarchy-lock-face ]]; then
+      rm -f /etc/pam.d/omarchy-lock-face || failed=1
     fi
-  fi
-
-  if command -v facelock >/dev/null 2>&1; then
-    echo "Removing Facelock PAM configuration..."
-    local filename
-    for file in "$PAM_DIR"/*; do
-      if [[ -f "$file" ]] && grep -qs "pam_facelock\.so" "$file"; then
-        filename=$(basename "$file")
-        echo "Removing PAM service: $filename..."
-        if ! sudo facelock pam remove --service "$filename"; then
-          pam_failed=1
+    if command -v facelock >/dev/null 2>&1; then
+      for file in /etc/pam.d/*; do
+        if [[ -f "$file" && ! -L "$file" ]] && grep -qs "pam_facelock\.so" "$file"; then
+          filename=$(basename "$file")
+          echo "Removing PAM service: $filename..."
+          if ! facelock pam remove --service "$filename"; then
+            failed=1
+          fi
         fi
-      fi
-    done
+      done
+    fi
+    exit "$failed"
+  '; then
+    pam_failed=1
   fi
 
   if (( pam_failed )); then
@@ -476,24 +514,24 @@ do_uninstall() {
   echo ""
   echo "Uninstalling facelock-bin..."
   if pacman -Q facelock-bin >/dev/null 2>&1; then
-    sudo pacman -Rns --noconfirm facelock-bin
+    "${sudo_cmd[@]}" pacman -Rns --noconfirm facelock-bin
   elif pacman -Q facelock >/dev/null 2>&1; then
-    sudo pacman -Rns --noconfirm facelock
+    "${sudo_cmd[@]}" pacman -Rns --noconfirm facelock
   elif pacman -Q facelock-git >/dev/null 2>&1; then
-    sudo pacman -Rns --noconfirm facelock-git
+    "${sudo_cmd[@]}" pacman -Rns --noconfirm facelock-git
   fi
 
   # 6. Remove any remaining enrolled face data and database files
   echo ""
   echo "Removing any remaining enrolled face data..."
-  sudo rm -rf "$FACELOCK_DATA_DIR/enrolled" "$FACELOCK_DATA_DIR/facelock.db"* 2>/dev/null || true
+  "${sudo_cmd[@]}" bash -c 'rm -rf /var/lib/facelock/enrolled /var/lib/facelock/facelock.db*' 2>/dev/null || true
   echo "✓ Enrolled faces data removed."
 
   # 7. Remove root-owned IR helper if installed
   # Leftovers from the self-installing root helper dropped in 1.2.2.
-  sudo rm -f /usr/local/libexec/omarchy-facelock-set-ir 2>/dev/null || true
-  sudo rm -f /etc/omarchy-facelock/root-helpers.sha256 2>/dev/null || true
-  sudo rmdir /etc/omarchy-facelock 2>/dev/null || true
+  "${sudo_cmd[@]}" rm -f /usr/local/libexec/omarchy-facelock-set-ir 2>/dev/null || true
+  "${sudo_cmd[@]}" rm -f /etc/omarchy-facelock/root-helpers.sha256 2>/dev/null || true
+  "${sudo_cmd[@]}" rmdir /etc/omarchy-facelock 2>/dev/null || true
 
   # 8. Clean up user state
   rm -f "$DISMISS_PAM_FILE" "$IR_CACHE_FILE" 2>/dev/null || true
@@ -504,20 +542,33 @@ do_uninstall() {
 }
 
 cmd_uninstall() {
-  launch_terminal "bash '$HELPER_PATH' do-uninstall"
+  local escaped_helper
+  printf -v escaped_helper '%q' "$HELPER_PATH"
+  launch_terminal "bash $escaped_helper do-uninstall"
 }
 
 do_edit_config() {
-  local cfg="$CONFIG_FILE"
-  if [[ -L "$cfg" || -d "$cfg" ]]; then
-    echo "Error: $cfg is a symlink or directory. Refusing to edit." >&2
-    return 1
+  local cfg="/etc/facelock/config.toml"
+  local sudo_cmd=()
+  if [[ $EUID -ne 0 ]]; then
+    sudo_cmd=(sudo)
   fi
 
-  if [[ ! -f "$cfg" ]]; then
-    sudo mkdir -p "$(dirname "$cfg")"
-    sudo touch "$cfg"
-    sudo chmod 0644 "$cfg"
+  if ! "${sudo_cmd[@]}" bash -c '
+    set -eo pipefail
+    cfg="/etc/facelock/config.toml"
+    cfg_dir="/etc/facelock"
+    if [[ -L "$cfg" || -d "$cfg" || -L "$cfg_dir" ]]; then
+      echo "Error: $cfg (or its parent) is a symlink or directory. Refusing to edit." >&2
+      exit 1
+    fi
+    if [[ ! -f "$cfg" ]]; then
+      mkdir -p "$cfg_dir"
+      touch "$cfg"
+      chmod 0644 "$cfg"
+    fi
+  '; then
+    return 1
   fi
 
   local default_editor="$HOME/.local/state/omarchy/defaults/editor"
@@ -535,9 +586,7 @@ do_edit_config() {
   echo ""
 
   local before_hash=""
-  if [[ -f "$cfg" ]]; then
-    before_hash=$(sha256sum "$cfg" 2>/dev/null || true)
-  fi
+  before_hash=$("${sudo_cmd[@]}" sha256sum "$cfg" 2>/dev/null || true)
 
   case "${ed##*/}" in
     zed | zeditor)
@@ -552,26 +601,24 @@ do_edit_config() {
       if command -v sudoedit >/dev/null 2>&1; then
         SUDO_EDITOR="$ed" sudoedit "$cfg"
       else
-        sudo "$ed" "$cfg"
+        "${sudo_cmd[@]}" "$ed" "$cfg"
       fi
       ;;
     *)
       if command -v sudoedit >/dev/null 2>&1 && command -v "$ed" >/dev/null 2>&1; then
         SUDO_EDITOR="$ed" sudoedit "$cfg"
       elif command -v "$ed" >/dev/null 2>&1; then
-        sudo "$ed" "$cfg"
+        "${sudo_cmd[@]}" "$ed" "$cfg"
       else
-        sudo nano "$cfg"
+        "${sudo_cmd[@]}" nano "$cfg"
       fi
       ;;
   esac
 
-  sudo chmod 0644 "$cfg" 2>/dev/null || true
+  "${sudo_cmd[@]}" chmod 0644 "$cfg" 2>/dev/null || true
 
   local after_hash=""
-  if [[ -f "$cfg" ]]; then
-    after_hash=$(sha256sum "$cfg" 2>/dev/null || true)
-  fi
+  after_hash=$("${sudo_cmd[@]}" sha256sum "$cfg" 2>/dev/null || true)
 
   if [[ "$before_hash" != "$after_hash" ]]; then
     echo ""
@@ -586,19 +633,19 @@ do_edit_config() {
 }
 
 cmd_edit_config() {
-  launch_terminal "bash '$HELPER_PATH' do-edit-config"
+  local escaped_helper
+  printf -v escaped_helper '%q' "$HELPER_PATH"
+  launch_terminal "bash $escaped_helper do-edit-config"
 }
 
 restart_facelock_daemon() {
   # Confirm the daemon actually restarted and is running; a config the daemon
   # rejects would leave it inactive, so do not report success in that case.
-  # sudo only outside test mode (FACELOCK_CONFIG_OVERRIDE set => unprivileged
-  # direct run, never sudo).
-  local sudo_cmd=""
-  if [[ $EUID -ne 0 && -z "${FACELOCK_CONFIG_OVERRIDE:-}" ]]; then
-    sudo_cmd="sudo"
+  local sudo_cmd=()
+  if [[ $EUID -ne 0 ]]; then
+    sudo_cmd=(sudo)
   fi
-  if ! $sudo_cmd systemctl restart facelock-daemon.service; then
+  if ! "${sudo_cmd[@]}" systemctl restart facelock-daemon.service; then
     echo "Error: failed to restart facelock-daemon.service." >&2
     return 1
   fi
@@ -615,106 +662,225 @@ do_set_require_ir() {
     return 1
   fi
 
-  # FACELOCK_CONFIG_OVERRIDE points at a test copy; empty in production. When
-  # it is set, no sudo is invoked at all, so it can never redirect a
-  # privileged write; in production the path below is fixed.
-  local cfg="${FACELOCK_CONFIG_OVERRIDE:-/etc/facelock/config.toml}"
-  local sudo_cmd=""
-  if [[ $EUID -ne 0 && -z "${FACELOCK_CONFIG_OVERRIDE:-}" ]]; then
-    sudo_cmd="sudo"
+  local sudo_cmd=()
+  if [[ $EUID -ne 0 ]]; then
+    sudo_cmd=(sudo)
   fi
 
-  # No-op guards live in cmd_set_require_ir; this function only edits.
+  # Read, validate, stage inside root-owned /etc/facelock, check for
+  # concurrent edits, atomically commit, and restart+verify the daemon inside
+  # one privileged step. Any restart/is-active failure rolls back to the
+  # preserved backup before returning non-zero.
+  "${sudo_cmd[@]}" python3 -c '
+import fcntl, os, re, stat, subprocess, sys, tempfile, tomllib
 
-  local cfg_dir
-  cfg_dir=$(dirname "$cfg")
-  if [[ -L "$cfg" || -d "$cfg" || -L "$cfg_dir" ]]; then
-    echo "Error: $cfg (or its parent) is a symlink or directory. Refusing to modify." >&2
-    return 1
-  fi
+new_val = sys.argv[1] if len(sys.argv) > 1 else ""
+if new_val not in ("true", "false"):
+    sys.stderr.write("Error: Invalid require_ir value (must be true or false): %r\n" % (new_val,))
+    sys.exit(1)
 
-  local tmp ok=1
-  tmp=$(mktemp) || return 1
-  if [[ ! -f "$cfg" ]]; then
-    if [[ "$new_val" == "false" ]]; then
-      printf '[security]\nrequire_ir = false\n' >"$tmp"
-    else
-      printf '[security]\n# require_ir = true\n' >"$tmp"
-    fi
-  else
-    # Edit the [security] table with a real TOML parser instead of sed: validate
-    # the current file, rewrite only require_ir (header match is
-    # whitespace-tolerant so a differently-spaced [security] table is not
-    # duplicated), re-parse to confirm the edit is valid and took effect, then
-    # stage the result. Any parse or validation failure aborts before $cfg is
-    # touched, and the daemon is not restarted. The staged copy is written by
-    # the ordinary user; only the fixed sudo'd install command below touches
-    # $cfg.
-    python3 - "$cfg" "$new_val" >"$tmp" <<'PY' || ok=0
-import sys, tomllib, re
+val = (new_val == "true")
+wanted = "require_ir = false" if not val else "# require_ir = true"
 
-cfg, new_val = sys.argv[1], sys.argv[2]
-val = new_val == "true"
-wanted = "require_ir = false" if val is False else "# require_ir = true"
+cfg_dir = "/etc/facelock"
+cfg = "/etc/facelock/config.toml"
+service = "facelock-daemon.service"
 
-with open(cfg, "rb") as f:
-    text = f.read().decode()
+if os.path.islink(cfg_dir) or (os.path.exists(cfg_dir) and not os.path.isdir(cfg_dir)):
+    sys.stderr.write("Error: %s is a symlink or non-directory. Refusing to modify.\n" % (cfg_dir,))
+    sys.exit(1)
+
+os.makedirs(cfg_dir, mode=0o755, exist_ok=True)
+if os.path.islink(cfg_dir) or not os.path.isdir(cfg_dir):
+    sys.stderr.write("Error: %s is not a real directory. Refusing to modify.\n" % (cfg_dir,))
+    sys.exit(1)
+
+lock_path = os.path.join(cfg_dir, ".config.toml.lock")
+lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
 try:
-    tomllib.loads(text)
-except Exception as e:
-    sys.stderr.write("Error: %s is not valid TOML (%s); refusing to edit.\n" % (cfg, e))
-    sys.exit(2)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
 
-lines = text.splitlines(keepends=True)
-sec_hdr = re.compile(r"^\s*\[\s*security\s*\]\s*(#.*)?\s*$")
-arr_hdr = re.compile(r"^\s*\[\[")
-any_hdr = re.compile(r"^\s*\[\[?[^\]]+\]\]?\s*(#.*)?\s*$")
-key_ir = re.compile(r"^\s*#?\s*require_ir\s*=")
+    if os.path.islink(cfg) or os.path.isdir(cfg):
+        sys.stderr.write("Error: %s is a symlink or directory. Refusing to modify.\n" % (cfg,))
+        sys.exit(1)
 
-hdr = next((i for i, l in enumerate(lines)
-            if not arr_hdr.match(l) and sec_hdr.match(l)), None)
+    orig_bytes = None
+    orig_sig = None
+    orig_mode = 0o644
+    orig_uid = 0
+    orig_gid = 0
 
-if hdr is not None:
-    end = next((i for i in range(hdr + 1, len(lines)) if any_hdr.match(lines[i])), len(lines))
-    seen = False
-    for i in range(hdr + 1, end):
-        if key_ir.match(lines[i]):
+    try:
+        fd = os.open(cfg, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        fd = None
+    except OSError as e:
+        sys.stderr.write("Error: cannot open %s (%s).\n" % (cfg, e))
+        sys.exit(1)
+
+    if fd is not None:
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                sys.stderr.write("Error: %s is not a regular file. Refusing to modify.\n" % (cfg,))
+                sys.exit(1)
+            orig_mode = stat.S_IMODE(st.st_mode)
+            orig_uid = st.st_uid
+            orig_gid = st.st_gid
+            orig_sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+            chunks = []
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            orig_bytes = b"".join(chunks)
+        finally:
+            os.close(fd)
+
+    if orig_bytes is None:
+        newtext = "[security]\nrequire_ir = false\n" if not val else "[security]\n# require_ir = true\n"
+    else:
+        try:
+            text = orig_bytes.decode("utf-8")
+            tomllib.loads(text)
+        except Exception as e:
+            sys.stderr.write("Error: %s is not valid TOML (%s); refusing to edit.\n" % (cfg, e))
+            sys.exit(2)
+
+        lines = text.splitlines(keepends=True)
+        sec_hdr = re.compile(r"^\s*\[\s*security\s*\]\s*(#.*)?\s*$")
+        arr_hdr = re.compile(r"^\s*\[\[")
+        any_hdr = re.compile(r"^\s*\[\[?[^\]]+\]\]?\s*(#.*)?\s*$")
+        key_ir = re.compile(r"^\s*#?\s*require_ir\s*=")
+
+        hdr = next((i for i, l in enumerate(lines)
+                    if not arr_hdr.match(l) and sec_hdr.match(l)), None)
+
+        if hdr is not None:
+            end = next((i for i in range(hdr + 1, len(lines)) if any_hdr.match(lines[i])), len(lines))
+            seen = False
+            for i in range(hdr + 1, end):
+                if key_ir.match(lines[i]):
+                    if not seen:
+                        nl = "\r\n" if lines[i].endswith("\r\n") else ("\n" if lines[i].endswith("\n") else "")
+                        lines[i] = wanted + nl
+                        seen = True
+                    else:
+                        lines[i] = "# " + lines[i].lstrip("#").lstrip()
             if not seen:
-                nl = "\n" if lines[i].endswith("\n") else ""
-                lines[i] = wanted + nl
-                seen = True
-            else:
-                lines[i] = "# " + lines[i].lstrip("#").lstrip()
-    if not seen:
-        lines.insert(hdr + 1, wanted + "\n")
-else:
-    sep = "" if not lines or lines[-1].endswith("\n") else "\n"
-    lines.append("%s\n[security]\n%s\n" % (sep, wanted))
+                lines.insert(hdr + 1, wanted + "\n")
+        else:
+            sep = "" if not lines or lines[-1].endswith("\n") else "\n"
+            lines.append("%s\n[security]\n%s\n" % (sep, wanted))
 
-newtext = "".join(lines)
-try:
-    reparsed = tomllib.loads(newtext)
-except Exception as e:
-    sys.stderr.write("Error: edited %s would be invalid TOML (%s); aborting.\n" % (cfg, e))
-    sys.exit(3)
-if reparsed.get("security", {}).get("require_ir", True) != val:
-    sys.stderr.write("Error: edit did not set security.require_ir as expected; aborting.\n")
-    sys.exit(4)
-sys.stdout.write(newtext)
-PY
-  fi
+        newtext = "".join(lines)
 
-  if (( ok )); then
-    [[ -d "$cfg_dir" ]] || $sudo_cmd mkdir -p "$cfg_dir" || ok=0
-    $sudo_cmd install -m 0644 "$tmp" "$cfg" || ok=0
-  fi
-  rm -f "$tmp"
-  if (( ! ok )); then
-    echo "Error: could not update $cfg." >&2
-    return 1
-  fi
+    try:
+        reparsed = tomllib.loads(newtext)
+    except Exception as e:
+        sys.stderr.write("Error: edited %s would be invalid TOML (%s); aborting.\n" % (cfg, e))
+        sys.exit(3)
 
-  restart_facelock_daemon
+    sec = reparsed.get("security", {})
+    if not isinstance(sec, dict) or sec.get("require_ir", True) != val:
+        sys.stderr.write("Error: edit did not set security.require_ir as expected; aborting.\n")
+        sys.exit(4)
+
+    new_bytes = newtext.encode("utf-8")
+    if orig_bytes is not None and new_bytes == orig_bytes:
+        sys.exit(0)
+
+    def write_verified(prefix, data, mode, uid, gid):
+        f = tempfile.NamedTemporaryFile(dir=cfg_dir, prefix=prefix, delete=False)
+        path = f.name
+        try:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        finally:
+            f.close()
+        os.chmod(path, mode)
+        if os.geteuid() == 0:
+            os.chown(path, uid, gid)
+        with open(path, "rb") as vf:
+            if vf.read() != data:
+                raise RuntimeError("staged file verification failed")
+        return path
+
+    def sync_dir(d):
+        dfd = os.open(d, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+
+    backup_path = None
+    stage_path = None
+    try:
+        if orig_bytes is not None:
+            backup_path = write_verified(".config.toml.bak.", orig_bytes, orig_mode, orig_uid, orig_gid)
+        stage_path = write_verified(".config.toml.tmp.", new_bytes, orig_mode, orig_uid, orig_gid)
+
+        if orig_bytes is None:
+            try:
+                os.link(stage_path, cfg)
+            except FileExistsError:
+                sys.stderr.write("Error: %s was created concurrently; refusing to overwrite.\n" % (cfg,))
+                sys.exit(5)
+            os.unlink(stage_path)
+            stage_path = None
+        else:
+            try:
+                cur_st = os.lstat(cfg)
+            except FileNotFoundError:
+                sys.stderr.write("Error: %s was removed concurrently; refusing to overwrite.\n" % (cfg,))
+                sys.exit(5)
+            if not stat.S_ISREG(cur_st.st_mode) or (cur_st.st_dev, cur_st.st_ino, cur_st.st_mtime_ns, cur_st.st_size) != orig_sig:
+                sys.stderr.write("Error: %s was modified concurrently; refusing to overwrite.\n" % (cfg,))
+                sys.exit(5)
+            with open(cfg, "rb") as cf:
+                if cf.read() != orig_bytes:
+                    sys.stderr.write("Error: %s contents changed concurrently; refusing to overwrite.\n" % (cfg,))
+                    sys.exit(5)
+            os.replace(stage_path, cfg)
+            stage_path = None
+
+        sync_dir(cfg_dir)
+
+        try:
+            r1 = subprocess.run(["systemctl", "restart", service])
+            r2 = subprocess.run(["systemctl", "is-active", "--quiet", service]) if r1.returncode == 0 else None
+            restart_ok = (r1.returncode == 0 and r2 is not None and r2.returncode == 0)
+        except OSError as sub_err:
+            sys.stderr.write("Error: could not invoke systemctl (%s).\n" % (sub_err,))
+            restart_ok = False
+        if not restart_ok:
+            sys.stderr.write("Error: %s failed to restart cleanly; rolling back %s.\n" % (service, cfg))
+            try:
+                if orig_bytes is None:
+                    if os.path.isfile(cfg) and not os.path.islink(cfg):
+                        with open(cfg, "rb") as cf:
+                            if cf.read() == new_bytes:
+                                os.unlink(cfg)
+                else:
+                    os.replace(backup_path, cfg)
+                    backup_path = None
+                sync_dir(cfg_dir)
+                subprocess.run(["systemctl", "restart", service])
+            except Exception as re_err:
+                sys.stderr.write("Error: rollback failed (%s); backup retained at %s\n" % (re_err, backup_path))
+                backup_path = None
+                sys.exit(1)
+            sys.exit(1)
+    finally:
+        if stage_path and os.path.exists(stage_path):
+            os.unlink(stage_path)
+        if backup_path and os.path.exists(backup_path):
+            os.unlink(backup_path)
+finally:
+    os.close(lock_fd)
+' "$new_val"
 }
 
 has_ir_camera() {
@@ -812,7 +978,9 @@ do_setup() {
 }
 
 cmd_setup() {
-  launch_terminal "bash '$HELPER_PATH' do-setup"
+  local escaped_helper
+  printf -v escaped_helper '%q' "$HELPER_PATH"
+  launch_terminal "bash $escaped_helper do-setup"
 }
 
 cmd_enroll() {
@@ -888,12 +1056,13 @@ cmd_set_require_ir() {
     return $?
   fi
 
-  # /etc/facelock/config.toml is root-owned, but the plugin never runs as root
-  # and installs nothing that root executes. The edit runs in a terminal the
-  # user launches and watches, where the only privileged commands are sudo'd
-  # system binaries given fixed arguments (install, systemctl). This is the
-  # same shape as Setup, Enroll, Edit-config and Uninstall.
-  launch_terminal "bash '$HELPER_PATH' do-set-require-ir $new_val"
+  # /etc/facelock/config.toml is root-owned, so the update runs in a visible
+  # terminal where the user authenticates with sudo. Read, TOML validation,
+  # staging, atomic commit, daemon restart, and rollback all happen under
+  # privilege against the fixed /etc/facelock/config.toml path.
+  local escaped_helper
+  printf -v escaped_helper '%q' "$HELPER_PATH"
+  launch_terminal "bash $escaped_helper do-set-require-ir $new_val"
 }
 
 cmd_require_ir_toggle() {

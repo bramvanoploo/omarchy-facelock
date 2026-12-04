@@ -4,10 +4,35 @@
 set -u
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
+
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+mkdir -p "$TMP/bin" "$TMP/etc_facelock"
+cfg="$TMP/etc_facelock/config.toml"
+export FACELOCK_CONFIG_OVERRIDE="$cfg"
+export TEST_ETC_FACELOCK="$TMP/etc_facelock"
+
+cat >"$TMP/bin/systemctl" <<'STUB'
+#!/usr/bin/env bash
+exit 0
+STUB
+chmod +x "$TMP/bin/systemctl"
+
+cat >"$TMP/bin/sudo" <<'STUB'
+#!/usr/bin/env bash
+exec python3 -c '
+import os, sys
+etc_dir = os.environ["TEST_ETC_FACELOCK"]
+args = [a.replace("/etc/facelock", etc_dir) for a in sys.argv[1:]]
+os.execvp(args[0], args)
+' "$@"
+STUB
+chmod +x "$TMP/bin/sudo"
+export PATH="$TMP/bin:$PATH"
+
 # shellcheck source=../scripts/facelock-helper
 source "$HERE/scripts/facelock-helper"
 set +e
-restart_facelock_daemon() { :; }
 
 fail=0
 check() { # desc expected actual
@@ -18,11 +43,6 @@ check() { # desc expected actual
     fail=$((fail + 1))
   fi
 }
-
-TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT
-cfg="$TMP/config.toml"
-export FACELOCK_CONFIG_OVERRIDE="$cfg"
 
 rm -f "$cfg"
 check "missing config defaults to true" "true" "$(get_require_ir)"

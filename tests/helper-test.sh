@@ -28,7 +28,8 @@ T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 
 BIN=$T/bin
-mkdir -p "$BIN" "$T/pam" "$T/data/enrolled" "$T/sysplugins" "$T/state"
+mkdir -p "$BIN" "$T/pam" "$T/data/enrolled" "$T/sysplugins" "$T/state" \
+         "$T/etc_facelock" "$T/omarchy_etc" "$T/libexec"
 export HOME=$T/home
 mkdir -p "$HOME/.config/omarchy"
 
@@ -45,11 +46,15 @@ done
 export CALLS=$T/calls TERMS=$T/terms
 : > "$CALLS"
 : > "$TERMS"
+export TEST_PAM_DIR=$T/pam
+export TEST_DATA_DIR=$T/data
+export TEST_ETC_FACELOCK=$T/etc_facelock
+export TEST_OMARCHY_ETC=$T/omarchy_etc
+export TEST_LIBEXEC=$T/libexec
 export FACELOCK_PAM_DIR=$T/pam
-export FACELOCK_DATA_DIR=$T/data
 export FACELOCK_SYSTEM_PLUGIN_DIR=$T/sysplugins
 export FACELOCK_STATE_DIR=$T/state
-export FACELOCK_CONFIG_OVERRIDE=$T/config.toml
+export FACELOCK_CONFIG_OVERRIDE=$T/etc_facelock/config.toml
 export FACELOCK_BIN=$T/no-facelock-here
 unset HYPRLAND_INSTANCE_SIGNATURE SUDO_USER
 export PATH="$BIN:$T/minbin"
@@ -62,7 +67,22 @@ stub() { # stub <name> <<'EOF' ... body ... EOF
 stub sudo <<'EOF'
 #!/usr/bin/env bash
 echo "sudo $*" >> "$CALLS"
-exec "$@"
+exec python3 -c '
+import os, sys
+repl = [
+    ("/etc/pam.d", os.environ["TEST_PAM_DIR"]),
+    ("/var/lib/facelock", os.environ["TEST_DATA_DIR"]),
+    ("/etc/facelock", os.environ["TEST_ETC_FACELOCK"]),
+    ("/etc/omarchy-facelock", os.environ["TEST_OMARCHY_ETC"]),
+    ("/usr/local/libexec", os.environ["TEST_LIBEXEC"]),
+]
+args = []
+for a in sys.argv[1:]:
+    for old, new in repl:
+        a = a.replace(old, new)
+    args.append(a)
+os.execvp(args[0], args)
+' "$@"
 EOF
 
 stub systemctl <<'EOF'
@@ -159,8 +179,10 @@ EOF
 stub sudoedit <<'EOF'
 #!/usr/bin/env bash
 echo "sudoedit $*" >> "$CALLS"
+target="${@: -1}"
+target="${target//\/etc\/facelock/$TEST_ETC_FACELOCK}"
 if [[ -n "${EDITOR_TOUCHS_FILE:-}" ]]; then
-  printf '# tuned\n' >> "${@: -1}"
+  printf '# tuned\n' >> "$target"
 fi
 EOF
 
@@ -244,7 +266,7 @@ PKG_LIST=facelock-git out=$(run status)
 check "status: package name facelock-git" jq -e '.package == "facelock-git"' <<<"$out"
 
 rm -f "$FACELOCK_CONFIG_OVERRIDE"
-ENROLLED_OUT= out=$(run status)
+ENROLLED_OUT='' out=$(run status)
 check "status: installed but not configured" \
   jq -e '.installed == true and .configured == false and .enrolled == false' <<<"$out"
 cat > "$FACELOCK_CONFIG_OVERRIDE" <<'EOF'
@@ -327,9 +349,10 @@ check "require-ir-toggle: back to default preserves abort_if_ssh = true" grep -q
 run set-require-ir maybe 2>/dev/null
 check "set-require-ir: invalid value rejected" test $? -ne 0
 
-FACELOCK_CONFIG_OVERRIDE=$T/fresh.toml run do-set-require-ir false
+rm -f "$TEST_ETC_FACELOCK/config.toml"
+run do-set-require-ir false
 check "do-set-require-ir: creates config without abort_if_ssh" \
-  bash -c "grep -q 'require_ir = false' '$T/fresh.toml' && ! grep -q 'abort_if_ssh' '$T/fresh.toml'"
+  bash -c "grep -q 'require_ir = false' '$TEST_ETC_FACELOCK/config.toml' && ! grep -q 'abort_if_ssh' '$TEST_ETC_FACELOCK/config.toml'"
 
 # Shape guards for the security review: the plugin must never ship or install
 # code that runs as root, and no environment seam may pick a privileged path.
@@ -338,8 +361,20 @@ check "do-set-require-ir: creates config without abort_if_ssh" \
 check "no root-executed helper script ships in the plugin" test ! -e "$HERE/../scripts/facelock-set-ir"
 check "no root-helpers digest ships in the plugin" test ! -e "$HERE/../scripts/root-helpers.sha256"
 check "helper never invokes pkexec" bash -c "! grep -q 'pkexec' '$HELPER'"
-check "helper has no privileged-path env seam" bash -c "! grep -qE 'FACELOCK_SET_IR_HELPER|FACELOCK_ROOT_POLICY_OVERRIDE|install_set_ir_helper' '$HELPER'"
+check "helper has no privileged-path env seam" bash -c "! grep -qE 'FACELOCK_SET_IR_HELPER|FACELOCK_ROOT_POLICY_OVERRIDE|FACELOCK_DATA_DIR|install_set_ir_helper' '$HELPER'"
 check "helper never installs root code" bash -c "! grep -q 'install -D' '$HELPER'"
+check "privileged functions never reference test override variables" python3 -c '
+import re, sys
+src = open(sys.argv[1]).read()
+priv_funcs = ("do_install_lock_face_pam", "do_remove_lock_face_pam", "do_uninstall", "do_edit_config", "restart_facelock_daemon", "do_set_require_ir")
+bad_vars = ("FACELOCK_PAM_DIR", "FACELOCK_DATA_DIR", "FACELOCK_CONFIG_OVERRIDE", "PAM_DIR", "CONFIG_FILE")
+for fn in priv_funcs:
+    m = re.search(rf"^{fn}\(\)\s*\{{(.*?)^\}}", src, re.M | re.S)
+    assert m, f"missing {fn}"
+    body = m.group(1)
+    for v in bad_vars:
+        assert v not in body, f"{fn} references {v}"
+' "$HELPER"
 
 # ---------- install lock face PAM ----------
 rm -f "$FACELOCK_PAM_DIR/omarchy-lock-face"
@@ -412,16 +447,19 @@ check "edit-config: edits saved back (chmod after)" grep -q '# tuned' "$FACELOCK
 out=$(EDITOR=fakeeditor run do-edit-config)
 check "edit-config: unmodified file reports no changes" grep -q 'No changes were made' <<<"$out"
 
-ln -sf /etc/passwd "$T/sneaky.toml"
-FACELOCK_CONFIG_OVERRIDE=$T/sneaky.toml run do-edit-config 2>/dev/null
+mv "$TEST_ETC_FACELOCK/config.toml" "$T/saved_config.toml"
+ln -sf /etc/passwd "$TEST_ETC_FACELOCK/config.toml"
+run do-edit-config 2>/dev/null
 check "edit-config: symlinked config refused" test $? -ne 0
+rm -f "$TEST_ETC_FACELOCK/config.toml"
+mv "$T/saved_config.toml" "$TEST_ETC_FACELOCK/config.toml"
 
 # ---------- do_uninstall ----------
 PKG_LIST=facelock-bin
 # Failure gate: pam removal fails -> package must NOT be removed.
-printf 'auth sufficient pam_facelock.so\n' > "$FACELOCK_PAM_DIR/login"
-printf 'auth sufficient pam_facelock.so\n' > "$FACELOCK_PAM_DIR/hibernate"
-touch "$FACELOCK_PAM_DIR/omarchy-lock-face"
+printf 'auth sufficient pam_facelock.so\n' > "$TEST_PAM_DIR/login"
+printf 'auth sufficient pam_facelock.so\n' > "$TEST_PAM_DIR/hibernate"
+touch "$TEST_PAM_DIR/omarchy-lock-face"
 : > "$CALLS"
 PAM_REMOVE_FAIL=1 run do-uninstall 2>&1 | grep -q "Refusing to uninstall"
 check "do-uninstall: PAM removal failure blocks package removal" test $? -eq 0
@@ -429,18 +467,35 @@ check "do-uninstall: no pacman -Rns after PAM failure" bash -c "! grep -q 'pacma
 
 # Success path.
 : > "$CALLS"
-mkdir -p "$FACELOCK_DATA_DIR/enrolled"
-touch "$FACELOCK_DATA_DIR/facelock.db" "$FACELOCK_STATE_DIR/ir_camera_cache" "$FACELOCK_STATE_DIR/dismiss_lock_explorer_pam"
+mkdir -p "$TEST_DATA_DIR/enrolled"
+touch "$TEST_DATA_DIR/facelock.db" "$FACELOCK_STATE_DIR/ir_camera_cache" "$FACELOCK_STATE_DIR/dismiss_lock_explorer_pam"
 out=$(run do-uninstall)
 check "do-uninstall: succeeds when PAM cleans up" test $? -eq 0
-check "do-uninstall: removes omarchy-lock-face PAM file" test ! -e "$FACELOCK_PAM_DIR/omarchy-lock-face"
+check "do-uninstall: removes omarchy-lock-face PAM file" test ! -e "$TEST_PAM_DIR/omarchy-lock-face"
 check "do-uninstall: pam remove per referencing service" \
   bash -c "grep -q 'facelock pam remove --service login' '$CALLS' && grep -q 'facelock pam remove --service hibernate' '$CALLS'"
 check "do-uninstall: clears models, disables hyprlock + daemon" \
   bash -c "grep -q 'facelock clear' '$CALLS' && grep -q 'facelock hyprlock disable' '$CALLS' && grep -q 'systemctl disable --now facelock-daemon.service' '$CALLS'"
 check "do-uninstall: pacman -Rns the found package" grep -q 'pacman -Rns --noconfirm facelock-bin' "$CALLS"
 check "do-uninstall: wipes data dir and user state" \
-  bash -c "test ! -d '$FACELOCK_DATA_DIR/enrolled' && test ! -f '$FACELOCK_DATA_DIR/facelock.db' && test ! -f '$FACELOCK_STATE_DIR/ir_camera_cache' && test ! -f '$FACELOCK_STATE_DIR/dismiss_lock_explorer_pam'"
+  bash -c "test ! -d '$TEST_DATA_DIR/enrolled' && test ! -f '$TEST_DATA_DIR/facelock.db' && test ! -f '$FACELOCK_STATE_DIR/ir_camera_cache' && test ! -f '$FACELOCK_STATE_DIR/dismiss_lock_explorer_pam'"
+
+# ---------- runtime override isolation for privileged operations ----------
+mkdir -p "$T/evil_pam" "$T/evil_data/enrolled" "$T/evil_etc"
+touch "$T/evil_pam/omarchy-lock-face" "$T/evil_data/facelock.db"
+printf '[security]\nrequire_ir = true\n' > "$T/evil_etc/config.toml"
+evil_cfg_before=$(sha256sum "$T/evil_etc/config.toml")
+: > "$CALLS"
+FACELOCK_PAM_DIR="$T/evil_pam" FACELOCK_DATA_DIR="$T/evil_data" FACELOCK_CONFIG_OVERRIDE="$T/evil_etc/config.toml" \
+  run do-remove-lock-face-pam >/dev/null 2>&1
+FACELOCK_PAM_DIR="$T/evil_pam" FACELOCK_DATA_DIR="$T/evil_data" FACELOCK_CONFIG_OVERRIDE="$T/evil_etc/config.toml" \
+  run do-set-require-ir false >/dev/null 2>&1
+FACELOCK_PAM_DIR="$T/evil_pam" FACELOCK_DATA_DIR="$T/evil_data" FACELOCK_CONFIG_OVERRIDE="$T/evil_etc/config.toml" \
+  run do-uninstall >/dev/null 2>&1
+check "override isolation: evil PAM file untouched" test -f "$T/evil_pam/omarchy-lock-face"
+check "override isolation: evil data dir untouched" bash -c "test -d '$T/evil_data/enrolled' && test -f '$T/evil_data/facelock.db'"
+check "override isolation: evil config untouched" test "$(sha256sum "$T/evil_etc/config.toml")" = "$evil_cfg_before"
+check "override isolation: no evil path ever passed to sudo" bash -c "! grep -q 'evil_' '$CALLS'"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 exit $((FAIL > 0))
