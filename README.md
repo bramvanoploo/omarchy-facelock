@@ -62,6 +62,29 @@ omarchy plugin update bramvanoploo.omarchy-facelock --yes
 omarchy plugin remove bramvanoploo.omarchy-facelock --yes
 ```
 
+## The IR toggle and its root helper
+
+The bar's IR camera setting writes to root-owned
+`/etc/facelock/config.toml` through a helper installed at
+`/usr/local/libexec/omarchy-facelock-set-ir`. The Setup Wizard installs it from
+the published release fetched from this plugin's upstream over HTTPS - never from
+the checkout, which is user-writable - and records the accepted digest in
+`/etc/omarchy-facelock/root-helpers.sha256`. That record is what keeps the
+root-owned helper bound to the release that was set up: if a later install
+disagrees with it (a moved tag, a downgrade, a tampered checkout), it is refused
+and the existing helper is left alone.
+
+After a legitimate plugin update that changes the helper, accept the new release
+deliberately:
+
+```bash
+sudo rm /etc/omarchy-facelock/root-helpers.sha256
+```
+
+Then open the Facelock panel in the bar and run **Setup** again (or run
+`~/.config/omarchy/plugins/bramvanoploo.omarchy-facelock/scripts/facelock-helper do-setup`
+in a terminal).
+
 ## Development
 
 Run the test suites (helper backend + QML model):

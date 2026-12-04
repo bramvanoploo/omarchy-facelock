@@ -741,7 +741,9 @@ do_setup() {
     echo "Notice: the root-owned IR helper was not installed, so the IR camera"
     echo "setting in the bar cannot be changed. Re-run the Setup Wizard with"
     echo "network access to this plugin's upstream, after installing or updating"
-    echo "it from the marketplace."
+    echo "it from the marketplace. If the release recorded in"
+    echo "/etc/omarchy-facelock/root-helpers.sha256 no longer matches the new one,"
+    echo "the message says which file to remove first."
     echo ""
   fi
   sudo facelock setup
@@ -829,25 +831,34 @@ SET_IR_UPSTREAM_URL="https://github.com/bramvanoploo/omarchy-facelock"
 # being the reviewed release. Take both from the release tag fetched over HTTPS
 # from the canonical upstream instead, into a throwaway repository created with
 # the user's and system's git config ignored (so a url.<base>.insteadOf rewrite
-# cannot redirect the fetch). Git objects are content-addressed and only the
-# repository owner can move that tag, so the installed bytes are the published
-# ones no matter what the checkout contains.
-# shortcut: the trust anchor is the upstream account plus TLS - it proves what the
-# owner published for this version, not that a reviewer signed it. Move to
-# minisign/GPG verification with a key kept outside the checkout if the
-# marketplace ever ships a key mechanism.
+# cannot redirect the fetch).
+#
+# That fetch only stages bytes. Reading the pinned digest, extracting the helper,
+# comparing it against the root-owned record and installing it all happen inside
+# one elevated step, so no user-writable file is ever verified and then re-opened
+# for copying, and the record that decides what is acceptable lives in
+# /etc/omarchy-facelock/root-helpers.sha256 - root-owned, so neither a later tag
+# move, nor a downgrade to some other published release, nor a tampered checkout
+# can install different root code unnoticed.
+# shortcut: trust on first use, anchored on the upstream account plus TLS. The
+# first Setup Wizard run records the release the marketplace has just reviewed,
+# because the marketplace ships no signing key for a plugin to verify against.
+# With such a key, verify a detached signature instead of recording a digest; to
+# bind the helper even more closely, ship it in the packaged facelock CLI (which
+# pacman already authenticates) and drop this install path entirely.
 install_set_ir_helper() {
   local helper_rel="scripts/facelock-set-ir"
   local sums_rel="scripts/root-helpers.sha256"
   local root="$(dirname "$HELPER_DIR")"
-  local version ref repo tmp want got rc=1
+  local version ref repo rc=1 elevated=()
   if ! command -v git >/dev/null 2>&1; then
     echo "Error: git is required to install the IR helper from the reviewed release." >&2
     return 1
   fi
-  # The version in the checkout only selects which upstream tag to verify against;
-  # a tampered value can at worst install an older published release, never a
-  # forged one. Anything that is not a plain x.y.z version is refused.
+  # The version in the checkout only selects which upstream tag to fetch; the
+  # root-owned record decides whether the bytes are acceptable. A tampered value
+  # can at worst offer another published release, which the record refuses, and
+  # anything that is not a plain x.y.z version is refused outright.
   version=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
     "$root/manifest.json" 2>/dev/null | head -n1)
   if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -858,24 +869,84 @@ install_set_ir_helper() {
   repo=$(mktemp -d "${TMPDIR:-/tmp}/facelock-release.XXXXXX") || return 1
   if git init -q --bare "$repo/upstream" &&
      GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null HOME="$repo" \
-       git -C "$repo/upstream" fetch -q --no-tags "$SET_IR_UPSTREAM_URL" "+$ref:$ref" &&
-     git -C "$repo/upstream" show "$ref:$helper_rel" >"$repo/helper" 2>/dev/null
+       git -C "$repo/upstream" fetch -q --no-tags "$SET_IR_UPSTREAM_URL" "+$ref:$ref"
   then
-    tmp="$repo/helper"
-    want=$(git -C "$repo/upstream" show "$ref:$sums_rel" 2>/dev/null |
-      awk -v p="$helper_rel" '$2 == p { print $1; exit }')
-    got=$(sha256sum "$tmp" | awk '{ print $1 }')
-    if [[ -z "$want" ]]; then
-      echo "Error: no reviewed-release checksum for $helper_rel in $ref; refusing to install the IR helper." >&2
-    elif [[ "$got" != "$want" ]]; then
-      echo "Error: IR helper does not match the reviewed release ($helper_rel); refusing to install it as root." >&2
-    elif [[ $EUID -eq 0 ]]; then
-      install -D -o root -g root -m 0755 "$tmp" "$SET_IR_HELPER"
-      rc=$?
-    else
-      sudo install -D -o root -g root -m 0755 "$tmp" "$SET_IR_HELPER"
-      rc=$?
-    fi
+    [[ $EUID -eq 0 ]] || elevated=(sudo)
+    # && / || rather than a bare call plus rc=$?: the script runs under
+    # set -e, which would exit before the temporary repository is cleaned up.
+    "${elevated[@]}" sh -s -- "$repo/upstream" "$SET_IR_HELPER" "$ref" \
+      "$helper_rel" "$sums_rel" <<'EOS' && rc=0 || rc=1
+up=$1; dest=$2; ref=$3; helper=$4; sums=$5
+# Elevated context: this is where the expectations are read and the bytes are
+# produced, so nothing that an ordinary user can rewrite is trusted and then
+# copied. sudo clears the environment, and a real root run always uses the
+# system record; the override exists only for tests without root.
+policy=/etc/omarchy-facelock/root-helpers.sha256
+if [ "$(id -u)" != 0 ] && [ -n "${FACELOCK_ROOT_POLICY_OVERRIDE:-}" ]; then
+  policy=$FACELOCK_ROOT_POLICY_OVERRIDE
+fi
+want=$(git -C "$up" show "$ref:$sums" 2>/dev/null |
+  awk -v p="$helper" '$2 == p { print $1; exit }')
+if [ -z "$want" ]; then
+  echo "Error: no reviewed-release checksum for $helper in $ref; refusing to install the IR helper." >&2
+  exit 1
+fi
+stage=$(mktemp) || exit 1
+if ! git -C "$up" cat-file blob "$ref:$helper" >"$stage" 2>/dev/null; then
+  echo "Error: $helper is not in $ref; refusing to install the IR helper." >&2
+  rm -f "$stage"
+  exit 1
+fi
+got=$(sha256sum "$stage" | awk '{ print $1 }')
+if [ "$got" != "$want" ]; then
+  echo "Error: IR helper does not match the reviewed release digest pinned in $ref; refusing to install it as root." >&2
+  rm -f "$stage"
+  exit 1
+fi
+recorded=$( [ -f "$policy" ] && awk -v p="$helper" '$2 == p { print $1; exit }' "$policy" )
+if [ -n "$recorded" ]; then
+  if [ "$recorded" != "$got" ]; then
+    echo "Error: refusing to install an IR helper that differs from the release recorded in $policy." >&2
+    echo "  recorded: $recorded" >&2
+    echo "  offered:  $got from $ref" >&2
+    echo "If this release is expected, remove the record and re-run the Setup Wizard:" >&2
+    echo "  sudo rm $policy" >&2
+    rm -f "$stage"
+    exit 1
+  fi
+else
+  commit=$(git -C "$up" rev-parse "$ref^{commit}" 2>/dev/null)
+  umask 022
+  mkdir -p "$(dirname "$policy")" &&
+    { echo "# Helper installed as root by the Facelock Setup Wizard."
+      echo "# A root install is only accepted when it matches these digests; remove"
+      echo "# this file with sudo to accept a different release."
+      echo "# Recorded from $ref at commit $commit."
+      printf '%s  %s\n' "$got" "$helper"; } >"$policy" || {
+      echo "Error: could not record the installed helper in $policy." >&2
+      rm -f "$stage"
+      exit 1
+    }
+fi
+if [ "$(id -u)" = 0 ]; then
+  install -D -o root -g root -m 0755 "$stage" "$dest"
+else
+  install -D -m 0755 "$stage" "$dest"
+fi
+if [ $? -ne 0 ]; then
+  echo "Error: could not install the IR helper to $dest." >&2
+  rm -f "$stage"
+  exit 1
+fi
+rm -f "$stage"
+# Verify the bytes that are now on disk, inside the same elevated step.
+if [ "$(sha256sum "$dest" 2>/dev/null | awk '{ print $1 }')" != "$got" ]; then
+  echo "Error: the installed IR helper does not match the reviewed release; removing it." >&2
+  rm -f "$dest"
+  exit 1
+fi
+exit 0
+EOS
   else
     echo "Error: could not fetch $ref from $SET_IR_UPSTREAM_URL; refusing to install the IR helper. This step needs network access to the plugin's upstream." >&2
   fi

@@ -2,8 +2,10 @@
 # Tests that the root-owned IR helper is installed from the *published release*
 # fetched from the plugin's upstream, not from the user-writable plugin checkout:
 # install_set_ir_helper() must fetch the release tag over the configured upstream
-# URL into a throwaway repository (ignoring user/system git config) and verify the
-# helper against the checksum pinned in that same tag.
+# URL into a throwaway repository (ignoring user/system git config), and the
+# elevated step must read the pinned digest, extract the helper, compare it with
+# the root-owned record and install it - so no user-writable file is verified and
+# then re-opened, and a release that differs from the recorded one is refused.
 # Run: bash tests/root-helper-install-test.sh
 set -u
 
@@ -28,27 +30,35 @@ check() { # desc expected actual
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
-# sudo stub: records the call, drops the -o/-g ownership flags (a non-root test
-# process cannot chown to root), then runs the rest for real.
+# sudo stub: records the call and runs it as this (non-root) test user. The
+# elevated step drops the root-only ownership flags itself when it is not root.
 mkdir -p "$TMP/bin"
 CALLS="$TMP/calls"
 cat >"$TMP/bin/sudo" <<STUB
 #!/usr/bin/env bash
 printf 'sudo %s\n' "\$*" >>"$CALLS"
-args=(); skip=0
-for a in "\$@"; do
-  if (( skip )); then skip=0; continue; fi
-  case "\$a" in -o|-g) skip=1; continue ;; esac
-  args+=("\$a")
-done
-exec "\${args[@]}"
+exec "\$@"
 STUB
 chmod +x "$TMP/bin/sudo"
 export PATH="$TMP/bin:$PATH"
 
 export FACELOCK_SET_IR_HELPER="$TMP/libexec/omarchy-facelock-set-ir"
 DEST="$FACELOCK_SET_IR_HELPER"
+# The root-owned record of the accepted release, standing in for
+# /etc/omarchy-facelock/root-helpers.sha256.
+mkdir -p "$TMP/etc"
+export FACELOCK_ROOT_POLICY_OVERRIDE="$TMP/etc/root-helpers.sha256"
+POLICY="$FACELOCK_ROOT_POLICY_OVERRIDE"
+# Keep every temporary repository the install creates inside the test sandbox so
+# the run can assert that none of them are left behind.
+mkdir -p "$TMP/tmpdir"
+export TMPDIR="$TMP/tmpdir"
 published_set_ir() { git -C "$UP" show "v1.2.2:scripts/facelock-set-ir"; }
+fix_sums() { # make $PUB's checksum file match whatever helper it now carries
+  printf '%s  scripts/facelock-set-ir\n' \
+    "$(sha256sum "$PUB/scripts/facelock-set-ir" | awk '{print $1}')" \
+    >"$PUB/scripts/root-helpers.sha256"
+}
 
 # --- the published release: what the upstream serves -------------------------
 PUB="$TMP/pub"; UP="$TMP/upstream.git"
@@ -87,6 +97,11 @@ nonzero() { (( rc != 0 )) && echo yes || echo no; }
 initpub; publish
 mkcheckout "$UP"
 
+# Shape of the install path: the helper bytes are extracted and hashed inside the
+# elevated step, and no file staged by the ordinary user is ever handed to root.
+check "no user-staged helper crosses the boundary" "no"  "$(grep -qF '$repo/helper' "$SRC_HELPER" && echo yes || echo no)"
+check "elevated step extracts the helper itself"   "yes" "$(grep -qF 'cat-file blob' "$SRC_HELPER" && echo yes || echo no)"
+
 # 1. The finding's attack: the checkout's helper *and* its pinned checksum are
 #    tampered, committed consistently with each other, and tagged - the values
 #    agree, but they are not the published release. Install must ignore all of
@@ -105,7 +120,7 @@ check "forged checkout: exit 0"            "0"   "$rc"
 check "forged checkout: not TAMPERED"      "no"  "$(grep -q TAMPERED "$DEST" && echo yes || echo no)"
 check "forged checkout: published bytes"   "yes" "$(cmp -s "$DEST" <(published_set_ir) && echo yes || echo no)"
 check "forged checkout: mode 0755"         "755" "$(stat -c %a "$DEST" 2>/dev/null)"
-check "forged checkout: sudo install"      "yes" "$(grep -q '^sudo install -D -o root -g root -m 0755' "$CALLS" && echo yes || echo no)"
+check "forged checkout: elevated step"     "yes" "$(grep -q '^sudo sh -s -- ' "$CALLS" && echo yes || echo no)"
 good="$TMP/good"; cp "$DEST" "$good"
 
 # 2. A poisoned ~/.gitconfig rewrites the upstream URL to an attacker repo that
@@ -164,6 +179,43 @@ run_install
 check "bad version: non-zero"              "yes"    "$(nonzero)"
 check "bad version: refused msg"           "yes"    "$(grep -qi 'no release version' "$TMP/out" && echo yes || echo no)"
 check "bad version: nothing installed"     ""       "$(stat -c %a "$DEST" 2>/dev/null)"
+
+# 7. The record: the accepted release is pinned on the root side, so a later
+#    release that disagrees with it cannot silently replace the root helper.
+published_digest() {
+  git -C "$UP" show v1.2.2:scripts/root-helpers.sha256 |
+    awk '$2 == "scripts/facelock-set-ir" { print $1; }'
+}
+initpub; publish
+set_manifest_version 1.2.2
+rm -f "$DEST"
+run_install
+check "matching release: exit 0"           "0"   "$rc"
+check "record pins the digest"             "yes" "$(grep -qF "$(published_digest)" "$POLICY" && echo yes || echo no)"
+check "record names the commit"            "yes" "$(grep -Eq '# Recorded from refs/tags/v1\.2\.2 at commit [0-9a-f]{40}' "$POLICY" && echo yes || echo no)"
+good2="$TMP/good2"; cp "$DEST" "$good2"
+
+# 8. Upstream moves the tag to a different release that is self-consistent with
+#    its own checksum file: still refused, because the record binds the helper to
+#    the release that was set up.
+printf '\necho MOVED\n' >>"$PUB/scripts/facelock-set-ir"
+fix_sums
+publish
+run_install
+check "moved tag: non-zero"                "yes" "$(nonzero)"
+check "moved tag: refused msg"             "yes" "$(grep -qi 'differs from the release recorded' "$TMP/out" && echo yes || echo no)"
+check "moved tag: names the record"        "yes" "$(grep -qF "$POLICY" "$TMP/out" && echo yes || echo no)"
+check "moved tag: dest kept"               "yes" "$(cmp -s "$DEST" "$good2" && echo yes || echo no)"
+check "moved tag: helper not MOVED"        "no"  "$(grep -q MOVED "$DEST" && echo yes || echo no)"
+
+# 9. Removing the record by hand is the documented way to accept a new release.
+rm -f "$POLICY"
+run_install
+check "re-pin after rm record: exit 0"     "0"   "$rc"
+check "re-pin after rm record: MOVED"      "yes" "$(grep -q MOVED "$DEST" && echo yes || echo no)"
+
+# 10. Every path, refusals included, cleans up the throwaway upstream clone.
+check "no release repos left behind"       "0"   "$(find "$TMP/tmpdir" -mindepth 1 | wc -l)"
 
 echo
 if (( fail )); then
