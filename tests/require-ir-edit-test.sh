@@ -27,6 +27,17 @@ cat >"$TMP/bin/systemctl" <<'STUB'
 case "$1" in
   restart)
     if [[ -n "${STUB_CALL_LOG:-}" ]]; then echo "restart" >>"$STUB_CALL_LOG"; fi
+    if [[ -n "${STUB_CHECK_STAGE_MODE:-}" ]]; then
+      for d in "$TEST_ETC_FACELOCK"/.config.toml.stage.*; do
+        [[ -d "$d" ]] && stat -c '%a' "$d" >>"$STUB_CHECK_STAGE_MODE"
+      done
+    fi
+    if [[ -n "${STUB_ADMIN_EDIT_DURING_RESTART:-}" ]]; then
+      printf '%s' "$STUB_ADMIN_EDIT_DURING_RESTART" >"$TEST_ETC_FACELOCK/config.toml"
+    fi
+    if [[ -n "${STUB_ADMIN_CHMOD_DURING_RESTART:-}" ]]; then
+      chmod "$STUB_ADMIN_CHMOD_DURING_RESTART" "$TEST_ETC_FACELOCK/config.toml"
+    fi
     exit "${STUB_RESTART_RC:-0}"
     ;;
   is-active)
@@ -145,5 +156,71 @@ evil_before=$(sha256sum "$TMP/evil.toml")
   do_set_require_ir false ) >/dev/null 2>&1
 check "override isolation: evil target untouched" "$evil_before" "$(sha256sum "$TMP/evil.toml")"
 check "override isolation: real target updated" "yes" "$(grep -qE '^require_ir = false$' "$cfg" && echo yes || echo no)"
+
+# 11. Rollback skips if administrator edited file after commit (during restart).
+printf '[security]\nrequire_ir = true\n' >"$cfg"
+( export STUB_RESTART_RC=1
+  export STUB_ADMIN_EDIT_DURING_RESTART=$'[security]\nrequire_ir = false\nabort_if_ssh = true\n# admin newer edit\n'
+  do_set_require_ir false ) >/dev/null 2>&1
+rc=$?
+check "rollback skipped on newer content edit: non-zero exit" "nonzero" "$([[ $rc -ne 0 ]] && echo nonzero || echo zero)"
+check "rollback skipped on newer content edit: admin edit preserved" "yes" "$(grep -q '# admin newer edit' "$cfg" && echo yes || echo no)"
+
+# 12. Rollback skips on permission-only change after commit (chmod during restart).
+printf '[security]\nrequire_ir = true\n' >"$cfg"
+chmod 0644 "$cfg"
+( export STUB_RESTART_RC=1
+  export STUB_ADMIN_CHMOD_DURING_RESTART=0640
+  do_set_require_ir false ) >/dev/null 2>&1
+rc=$?
+check "rollback skipped on permission-only edit: non-zero exit" "nonzero" "$([[ $rc -ne 0 ]] && echo nonzero || echo zero)"
+check "rollback skipped on permission-only edit: mode 640 preserved" "640" "$(stat -c '%a' "$cfg")"
+check "rollback skipped on permission-only edit: committed bytes kept" "yes" "$(grep -qE '^require_ir = false$' "$cfg" && echo yes || echo no)"
+
+# 13. Staging directory is strictly private (0700) and cleaned up afterwards.
+printf '[security]\nrequire_ir = true\n' >"$cfg"
+stage_log="$TMP/stage_mode.log"
+: >"$stage_log"
+( export STUB_CHECK_STAGE_MODE="$stage_log"
+  do_set_require_ir false ) >/dev/null 2>&1
+check "private staging: stage dir mode is 700" "700" "$(head -n1 "$stage_log")"
+check "private staging: no stage dir left after commit" "0" "$(find "$TMP/etc_facelock" -maxdepth 1 -name '.config.toml.stage.*' | wc -l)"
+
+# 14. POSIX access ACL is preserved across update and across rollback.
+printf '[security]\nrequire_ir = true\n' >"$cfg"
+chmod 0640 "$cfg"
+acl_supported=$(python3 -c '
+import errno, os, struct, sys
+p = sys.argv[1]
+# ACL_EA_VERSION=2; USER_OBJ(rw-), USER(nobody=65534,r--), GROUP_OBJ(r--), MASK(r--), OTHER(---)
+acl = struct.pack("<I", 2) + b"".join([
+    struct.pack("<HHI", 0x01, 6, 0xFFFFFFFF),
+    struct.pack("<HHI", 0x02, 4, 65534),
+    struct.pack("<HHI", 0x04, 4, 0xFFFFFFFF),
+    struct.pack("<HHI", 0x10, 4, 0xFFFFFFFF),
+    struct.pack("<HHI", 0x20, 0, 0xFFFFFFFF),
+])
+try:
+    os.setxattr(p, "system.posix_acl_access", acl)
+    print("yes")
+except OSError as e:
+    if e.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
+        print("no")
+    else:
+        raise
+' "$cfg")
+if [[ "$acl_supported" == "yes" ]]; then
+  acl_before=$(python3 -c 'import os, sys; print(os.getxattr(sys.argv[1], "system.posix_acl_access").hex())' "$cfg")
+  run false
+  acl_after=$(python3 -c 'import os, sys; print(os.getxattr(sys.argv[1], "system.posix_acl_access").hex())' "$cfg")
+  check "ACL preserved on commit: mode 640" "640" "$(stat -c '%a' "$cfg")"
+  check "ACL preserved on commit: xattr identical" "$acl_before" "$acl_after"
+
+  STUB_RESTART_RC=1 run true
+  acl_rollback=$(python3 -c 'import os, sys; print(os.getxattr(sys.argv[1], "system.posix_acl_access").hex())' "$cfg")
+  check "ACL preserved on rollback: mode 640" "640" "$(stat -c '%a' "$cfg")"
+  check "ACL preserved on rollback: xattr identical" "$acl_before" "$acl_rollback"
+  check "ACL preserved on rollback: content restored" "yes" "$(grep -qE '^require_ir = false$' "$cfg" && echo yes || echo no)"
+fi
 
 exit $((fail > 0))

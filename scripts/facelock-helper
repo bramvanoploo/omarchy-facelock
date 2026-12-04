@@ -667,12 +667,14 @@ do_set_require_ir() {
     sudo_cmd=(sudo)
   fi
 
-  # Read, validate, stage inside root-owned /etc/facelock, check for
-  # concurrent edits, atomically commit, and restart+verify the daemon inside
-  # one privileged step. Any restart/is-active failure rolls back to the
-  # preserved backup before returning non-zero.
+  # Read, validate, stage privately inside root-owned /etc/facelock, preserve
+  # access metadata (mode, owner, group, POSIX access ACL), check for
+  # concurrent content or metadata edits, atomically commit, and
+  # restart+verify the daemon inside one privileged step. Any restart/is-active
+  # failure rolls back only if the live file still matches the exact revision
+  # this invocation wrote.
   "${sudo_cmd[@]}" python3 -c '
-import fcntl, os, re, stat, subprocess, sys, tempfile, tomllib
+import errno, fcntl, os, re, shutil, stat, subprocess, sys, tempfile, tomllib
 
 new_val = sys.argv[1] if len(sys.argv) > 1 else ""
 if new_val not in ("true", "false"):
@@ -685,6 +687,7 @@ wanted = "require_ir = false" if not val else "# require_ir = true"
 cfg_dir = "/etc/facelock"
 cfg = "/etc/facelock/config.toml"
 service = "facelock-daemon.service"
+ACL_XATTR = "system.posix_acl_access"
 
 if os.path.islink(cfg_dir) or (os.path.exists(cfg_dir) and not os.path.isdir(cfg_dir)):
     sys.stderr.write("Error: %s is a symlink or non-directory. Refusing to modify.\n" % (cfg_dir,))
@@ -695,6 +698,93 @@ if os.path.islink(cfg_dir) or not os.path.isdir(cfg_dir):
     sys.stderr.write("Error: %s is not a real directory. Refusing to modify.\n" % (cfg_dir,))
     sys.exit(1)
 
+def get_access_acl(fd):
+    try:
+        return os.getxattr(fd, ACL_XATTR)
+    except OSError as e:
+        if e.errno in (errno.ENODATA, getattr(errno, "ENOATTR", errno.ENODATA), errno.ENOTSUP, errno.EOPNOTSUPP):
+            return None
+        raise
+
+def read_live(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        sys.stderr.write("Error: cannot open %s (%s).\n" % (path, e))
+        sys.exit(1)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            sys.stderr.write("Error: %s is not a regular file. Refusing to modify.\n" % (path,))
+            sys.exit(1)
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        data = b"".join(chunks)
+        acl = get_access_acl(fd)
+        sig = (
+            st.st_dev,
+            st.st_ino,
+            st.st_mtime_ns,
+            st.st_ctime_ns,
+            st.st_size,
+            st.st_mode,
+            st.st_uid,
+            st.st_gid,
+            acl,
+        )
+        return (data, sig, stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid, acl)
+    finally:
+        os.close(fd)
+
+def sync_dir(d):
+    dfd = os.open(d, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+def write_verified(stage_dir, name, data, mode, uid, gid, acl):
+    path = os.path.join(stage_dir, name)
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        view = memoryview(data)
+        total = 0
+        while total < len(view):
+            total += os.write(fd, view[total:])
+        if os.geteuid() == 0:
+            os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+        if acl is not None:
+            os.setxattr(fd, ACL_XATTR, acl)
+        os.fsync(fd)
+
+        st = os.fstat(fd)
+        if os.geteuid() == 0 and (st.st_uid != uid or st.st_gid != gid):
+            raise RuntimeError("staged ownership verification failed")
+        if stat.S_IMODE(st.st_mode) != mode:
+            raise RuntimeError("staged mode verification failed")
+        if get_access_acl(fd) != acl:
+            raise RuntimeError("staged access ACL verification failed")
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        if b"".join(chunks) != data:
+            raise RuntimeError("staged byte verification failed")
+    finally:
+        os.close(fd)
+    return path
+
 lock_path = os.path.join(cfg_dir, ".config.toml.lock")
 lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
 try:
@@ -704,43 +794,16 @@ try:
         sys.stderr.write("Error: %s is a symlink or directory. Refusing to modify.\n" % (cfg,))
         sys.exit(1)
 
-    orig_bytes = None
-    orig_sig = None
-    orig_mode = 0o644
-    orig_uid = 0
-    orig_gid = 0
-
-    try:
-        fd = os.open(cfg, os.O_RDONLY | os.O_NOFOLLOW)
-    except FileNotFoundError:
-        fd = None
-    except OSError as e:
-        sys.stderr.write("Error: cannot open %s (%s).\n" % (cfg, e))
-        sys.exit(1)
-
-    if fd is not None:
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                sys.stderr.write("Error: %s is not a regular file. Refusing to modify.\n" % (cfg,))
-                sys.exit(1)
-            orig_mode = stat.S_IMODE(st.st_mode)
-            orig_uid = st.st_uid
-            orig_gid = st.st_gid
-            orig_sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
-            chunks = []
-            while True:
-                chunk = os.read(fd, 65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            orig_bytes = b"".join(chunks)
-        finally:
-            os.close(fd)
-
-    if orig_bytes is None:
+    orig = read_live(cfg)
+    if orig is None:
+        orig_bytes = None
+        orig_mode = 0o644
+        orig_uid = 0
+        orig_gid = 0
+        orig_acl = None
         newtext = "[security]\nrequire_ir = false\n" if not val else "[security]\n# require_ir = true\n"
     else:
+        orig_bytes, _orig_sig, orig_mode, orig_uid, orig_gid, orig_acl = orig
         try:
             text = orig_bytes.decode("utf-8")
             tomllib.loads(text)
@@ -788,41 +851,22 @@ try:
         sys.exit(4)
 
     new_bytes = newtext.encode("utf-8")
-    if orig_bytes is not None and new_bytes == orig_bytes:
+    if orig is not None and new_bytes == orig_bytes:
         sys.exit(0)
 
-    def write_verified(prefix, data, mode, uid, gid):
-        f = tempfile.NamedTemporaryFile(dir=cfg_dir, prefix=prefix, delete=False)
-        path = f.name
-        try:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        finally:
-            f.close()
-        os.chmod(path, mode)
-        if os.geteuid() == 0:
-            os.chown(path, uid, gid)
-        with open(path, "rb") as vf:
-            if vf.read() != data:
-                raise RuntimeError("staged file verification failed")
-        return path
-
-    def sync_dir(d):
-        dfd = os.open(d, os.O_RDONLY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
-
+    # Keep both backup and staged files inside a private 0700 directory so
+    # unprivileged readers cannot access staged metadata/bytes prior to commit.
+    stage_dir = tempfile.mkdtemp(dir=cfg_dir, prefix=".config.toml.stage.")
+    os.chmod(stage_dir, 0o700)
     backup_path = None
     stage_path = None
+    keep_backup = False
     try:
-        if orig_bytes is not None:
-            backup_path = write_verified(".config.toml.bak.", orig_bytes, orig_mode, orig_uid, orig_gid)
-        stage_path = write_verified(".config.toml.tmp.", new_bytes, orig_mode, orig_uid, orig_gid)
+        if orig is not None:
+            backup_path = write_verified(stage_dir, "backup.toml", orig_bytes, orig_mode, orig_uid, orig_gid, orig_acl)
+        stage_path = write_verified(stage_dir, "next.toml", new_bytes, orig_mode, orig_uid, orig_gid, orig_acl)
 
-        if orig_bytes is None:
+        if orig is None:
             try:
                 os.link(stage_path, cfg)
             except FileExistsError:
@@ -831,22 +875,22 @@ try:
             os.unlink(stage_path)
             stage_path = None
         else:
-            try:
-                cur_st = os.lstat(cfg)
-            except FileNotFoundError:
+            cur = read_live(cfg)
+            if cur is None:
                 sys.stderr.write("Error: %s was removed concurrently; refusing to overwrite.\n" % (cfg,))
                 sys.exit(5)
-            if not stat.S_ISREG(cur_st.st_mode) or (cur_st.st_dev, cur_st.st_ino, cur_st.st_mtime_ns, cur_st.st_size) != orig_sig:
+            if cur[0] != orig_bytes or cur[1] != orig[1]:
                 sys.stderr.write("Error: %s was modified concurrently; refusing to overwrite.\n" % (cfg,))
                 sys.exit(5)
-            with open(cfg, "rb") as cf:
-                if cf.read() != orig_bytes:
-                    sys.stderr.write("Error: %s contents changed concurrently; refusing to overwrite.\n" % (cfg,))
-                    sys.exit(5)
             os.replace(stage_path, cfg)
             stage_path = None
 
         sync_dir(cfg_dir)
+
+        committed = read_live(cfg)
+        if committed is None or committed[0] != new_bytes:
+            sys.stderr.write("Error: committed %s changed unexpectedly before daemon restart.\n" % (cfg,))
+            sys.exit(1)
 
         try:
             r1 = subprocess.run(["systemctl", "restart", service])
@@ -855,29 +899,35 @@ try:
         except OSError as sub_err:
             sys.stderr.write("Error: could not invoke systemctl (%s).\n" % (sub_err,))
             restart_ok = False
+
         if not restart_ok:
-            sys.stderr.write("Error: %s failed to restart cleanly; rolling back %s.\n" % (service, cfg))
+            sys.stderr.write("Error: %s failed to restart cleanly; checking whether %s can be rolled back.\n" % (service, cfg))
+            live = None
             try:
-                if orig_bytes is None:
-                    if os.path.isfile(cfg) and not os.path.islink(cfg):
-                        with open(cfg, "rb") as cf:
-                            if cf.read() == new_bytes:
-                                os.unlink(cfg)
+                live = read_live(cfg)
+            except SystemExit:
+                live = None
+            if live is None or live[0] != committed[0] or live[1] != committed[1]:
+                sys.stderr.write("Error: %s changed after commit; skipping rollback to preserve newer administrator edit.\n" % (cfg,))
+                sys.exit(1)
+            try:
+                if orig is None:
+                    os.unlink(cfg)
                 else:
                     os.replace(backup_path, cfg)
                     backup_path = None
                 sync_dir(cfg_dir)
                 subprocess.run(["systemctl", "restart", service])
             except Exception as re_err:
+                keep_backup = True
                 sys.stderr.write("Error: rollback failed (%s); backup retained at %s\n" % (re_err, backup_path))
-                backup_path = None
                 sys.exit(1)
             sys.exit(1)
     finally:
         if stage_path and os.path.exists(stage_path):
             os.unlink(stage_path)
-        if backup_path and os.path.exists(backup_path):
-            os.unlink(backup_path)
+        if not keep_backup:
+            shutil.rmtree(stage_dir, ignore_errors=True)
 finally:
     os.close(lock_fd)
 ' "$new_val"
