@@ -425,6 +425,14 @@ for fn in priv_funcs:
     for v in bad_vars:
         assert v not in body, f"{fn} references {v}"
 ' "$HELPER"
+check "BarWidget only announces Require IR enabled after status confirms it" python3 -c '
+import sys
+qml = open(sys.argv[1]).read()
+notice_idx = qml.index("Require IR camera is now enabled.")
+apply_idx = qml.index("function applyStatus(")
+refresh_idx = qml.index("function refresh(")
+assert apply_idx < notice_idx < refresh_idx, "enable notice must live inside applyStatus"
+' "$HERE/../BarWidget.qml"
 
 # ---------- install lock face PAM ----------
 rm -f "$FACELOCK_PAM_DIR/omarchy-lock-face"

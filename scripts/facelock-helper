@@ -709,7 +709,7 @@ do_set_require_ir() {
   # failure rolls back only if the live file still matches the exact revision
   # this invocation wrote.
   "${sudo_cmd[@]}" python3 -c '
-import errno, fcntl, os, re, shutil, stat, subprocess, sys, tempfile, tomllib
+import copy, datetime, errno, fcntl, math, os, re, shutil, stat, subprocess, sys, tempfile, tomllib
 
 new_val = sys.argv[1] if len(sys.argv) > 1 else ""
 if new_val not in ("true", "false"):
@@ -855,42 +855,146 @@ try:
         orig_gid = 0
         orig_acl = None
         newtext = "[security]\nrequire_ir = false\n" if not val else "[security]\n# require_ir = true\n"
+        expected_stripped = {}
     else:
         orig_bytes, _orig_sig, orig_mode, orig_uid, orig_gid, orig_acl = orig
         try:
             text = orig_bytes.decode("utf-8")
-            tomllib.loads(text)
+            orig_data = tomllib.loads(text)
         except Exception as e:
             sys.stderr.write("Error: %s is not valid TOML (%s); refusing to edit.\n" % (cfg, e))
             sys.exit(2)
 
-        lines = text.splitlines(keepends=True)
-        sec_hdr = re.compile(r"^\s*\[\s*(?:security|\"security\"|\x27security\x27)\s*\]\s*(#.*)?\s*$")
-        arr_hdr = re.compile(r"^\s*\[\[")
-        any_hdr = re.compile(r"^\s*\[\[?[^\]]+\]\]?\s*(#.*)?\s*$")
-        key_ir = re.compile(r"^\s*#?\s*require_ir\s*=")
+        if "security" in orig_data and not isinstance(orig_data["security"], dict):
+            sys.stderr.write("Error: security in %s is not a table; refusing to edit.\n" % (cfg,))
+            sys.exit(2)
 
-        hdr = next((i for i, l in enumerate(lines)
-                    if not arr_hdr.match(l) and sec_hdr.match(l)), None)
+        def strip_require_ir(d):
+            res = copy.deepcopy(d)
+            if isinstance(res.get("security"), dict):
+                res["security"].pop("require_ir", None)
+                if not res["security"]:
+                    res.pop("security", None)
+            return res
 
-        if hdr is not None:
-            end = next((i for i in range(hdr + 1, len(lines)) if any_hdr.match(lines[i])), len(lines))
-            seen = False
-            for i in range(hdr + 1, end):
-                if key_ir.match(lines[i]):
-                    if not seen:
-                        nl = "\r\n" if lines[i].endswith("\r\n") else ("\n" if lines[i].endswith("\n") else "")
-                        lines[i] = wanted + nl
-                        seen = True
-                    else:
-                        lines[i] = "# " + lines[i].lstrip("#").lstrip()
-            if not seen:
-                lines.insert(hdr + 1, wanted + "\n")
-        else:
-            sep = "" if not lines or lines[-1].endswith("\n") else "\n"
-            lines.append("%s\n[security]\n%s\n" % (sep, wanted))
+        def toml_equal(a, b):
+            if type(a) is not type(b):
+                return False
+            if isinstance(a, float):
+                return (math.isnan(a) and math.isnan(b)) or a == b
+            if isinstance(a, dict):
+                return a.keys() == b.keys() and all(toml_equal(a[k], b[k]) for k in a)
+            if isinstance(a, list):
+                return len(a) == len(b) and all(toml_equal(x, y) for x, y in zip(a, b))
+            return a == b
 
-        newtext = "".join(lines)
+        expected_stripped = strip_require_ir(orig_data)
+
+        def try_line_edit():
+            lines = text.splitlines(keepends=True)
+            sec_hdr = re.compile(r"^\s*\[\s*(?:security|\"security\"|\x27security\x27)\s*\]\s*(?:#.*)?\s*$")
+            arr_hdr = re.compile(r"^\s*\[\[")
+            any_hdr = re.compile(r"^\s*\[\[?[^\]]+\]\]?\s*(?:#.*)?\s*$")
+            key_ir = re.compile(r"^\s*#?\s*(?:require_ir|\"require_ir\"|\x27require_ir\x27)\s*=")
+
+            hdr = next((i for i, l in enumerate(lines)
+                        if not arr_hdr.match(l) and sec_hdr.match(l)), None)
+
+            if hdr is not None:
+                if not isinstance(orig_data.get("security"), dict):
+                    return None
+                end = next((i for i in range(hdr + 1, len(lines)) if any_hdr.match(lines[i])), len(lines))
+                seen = False
+                for i in range(hdr + 1, end):
+                    if key_ir.match(lines[i]):
+                        if not seen:
+                            nl = "\r\n" if lines[i].endswith("\r\n") else ("\n" if lines[i].endswith("\n") else "")
+                            lines[i] = wanted + nl
+                            seen = True
+                        else:
+                            lines[i] = "# " + lines[i].lstrip("#").lstrip()
+                if not seen:
+                    lines.insert(hdr + 1, wanted + "\n")
+            elif "security" not in orig_data:
+                sep = "" if not lines or lines[-1].endswith("\n") else "\n"
+                lines.append("%s\n[security]\n%s\n" % (sep, wanted))
+            else:
+                # security already exists via dotted keys or inline table; use structural serialization.
+                return None
+
+            cand = "".join(lines)
+            try:
+                cand_data = tomllib.loads(cand)
+            except Exception:
+                return None
+            cand_sec = cand_data.get("security")
+            cand_val = cand_sec.get("require_ir", True) if isinstance(cand_sec, dict) else None
+            if not isinstance(cand_sec, dict) or not isinstance(cand_val, bool) or cand_val != val:
+                return None
+            if not toml_equal(strip_require_ir(cand_data), expected_stripped):
+                return None
+            return cand
+
+        newtext = try_line_edit()
+        if newtext is None:
+            BARE_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
+            def fmt_str(s):
+                out = ["\""]
+                for ch in s:
+                    o = ord(ch)
+                    if ch == "\\": out.append("\\\\")
+                    elif ch == "\"": out.append("\\\"")
+                    elif ch == "\b": out.append("\\b")
+                    elif ch == "\t": out.append("\\t")
+                    elif ch == "\n": out.append("\\n")
+                    elif ch == "\f": out.append("\\f")
+                    elif ch == "\r": out.append("\\r")
+                    elif o < 0x20 or o == 0x7f: out.append("\\u%04x" % o)
+                    else: out.append(ch)
+                out.append("\"")
+                return "".join(out)
+
+            def fmt_key(k):
+                return k if BARE_KEY.match(k) else fmt_str(k)
+
+            def fmt_val(v):
+                if isinstance(v, bool): return "true" if v else "false"
+                if isinstance(v, int): return str(v)
+                if isinstance(v, float):
+                    if math.isnan(v): return "nan"
+                    if math.isinf(v): return "inf" if v > 0 else "-inf"
+                    return repr(v)
+                if isinstance(v, str): return fmt_str(v)
+                if isinstance(v, (datetime.datetime, datetime.date, datetime.time)): return v.isoformat()
+                if isinstance(v, list): return "[" + ", ".join(fmt_val(x) for x in v) + "]"
+                if isinstance(v, dict): return "{ " + ", ".join("%s = %s" % (fmt_key(k), fmt_val(x)) for k, x in v.items()) + " }"
+                raise TypeError("Unsupported TOML value type: %s" % type(v).__name__)
+
+            def dump_toml(doc):
+                out = []
+                def emit_table(path, tbl):
+                    scalars = [(k, v) for k, v in tbl.items() if not isinstance(v, dict)]
+                    subtables = [(k, v) for k, v in tbl.items() if isinstance(v, dict)]
+                    if path:
+                        out.append("[%s]\n" % ".".join(fmt_key(p) for p in path))
+                        if path == ("security",) and "require_ir" not in tbl:
+                            out.append("# require_ir = true\n")
+                    for k, v in scalars:
+                        out.append("%s = %s\n" % (fmt_key(k), fmt_val(v)))
+                    for k, v in subtables:
+                        if out and not out[-1].endswith("\n\n"):
+                            out.append("\n")
+                        emit_table(path + (k,), v)
+                emit_table((), doc)
+                return "".join(out)
+
+            next_data = copy.deepcopy(orig_data)
+            sec_obj = next_data.setdefault("security", {})
+            if val:
+                sec_obj.pop("require_ir", None)
+            else:
+                sec_obj["require_ir"] = False
+            newtext = dump_toml(next_data)
 
     try:
         reparsed = tomllib.loads(newtext)
@@ -902,6 +1006,9 @@ try:
     eff_val = sec.get("require_ir", True) if isinstance(sec, dict) else None
     if not isinstance(sec, dict) or not isinstance(eff_val, bool) or eff_val != val:
         sys.stderr.write("Error: edit did not set security.require_ir as expected; aborting.\n")
+        sys.exit(4)
+    if orig is not None and not toml_equal(strip_require_ir(reparsed), expected_stripped):
+        sys.stderr.write("Error: edit altered unrelated keys in %s; aborting.\n" % (cfg,))
         sys.exit(4)
 
     new_bytes = newtext.encode("utf-8")

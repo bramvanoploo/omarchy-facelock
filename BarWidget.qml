@@ -22,6 +22,7 @@ Panel {
   property var confirmCancelAction: null
   property int activeTab: 0
   property bool lockPamPromptShownThisOpen: false
+  property bool pendingRequireIrEnableNotice: false
 
   readonly property string pluginDir: Qt.resolvedUrl(".").toString().replace(/^file:\/\//, "").replace(/\/$/, "")
   readonly property string helper: pluginDir + "/scripts/facelock-helper"
@@ -61,6 +62,18 @@ Panel {
     var parsed = Model.parseStatus(raw)
     if (parsed) {
       status = parsed
+      if (pendingRequireIrEnableNotice && parsed.requireIrKnown && parsed.requireIr) {
+        pendingRequireIrEnableNotice = false
+        if (opened && !parsed.hasIrCamera && !confirmOpen) {
+          askConfirmation(
+            "Require IR camera is now enabled.\n\nPlease note that no infrared (IR) camera was detected on this system, so face unlock will not be possible until a compatible IR camera is connected.",
+            "OK",
+            function() {},
+            function() {},
+            "Dismiss"
+          )
+        }
+      }
       if (opened) {
         checkLockExplorerPam()
       }
@@ -141,6 +154,7 @@ Panel {
       checkLockExplorerPam()
     } else {
       activeTab = 0
+      pendingRequireIrEnableNotice = false
       if (!confirmOpen) {
         handleCanceled()
       }
@@ -606,6 +620,7 @@ Panel {
                       "The current require_ir policy in /etc/facelock/config.toml cannot be read without administrator privileges.\n\nDo you want to require an IR camera (enable require_ir)?",
                       "Enable IR",
                       function() {
+                        root.pendingRequireIrEnableNotice = true
                         root.runAction("set-require-ir", "true")
                       },
                       function() {},
@@ -616,6 +631,7 @@ Panel {
                       "Using a non-IR (regular RGB) camera is less secure because it lacks infrared depth and liveness detection, making it more vulnerable to spoofing (such as photos or digital screens).\n\nAre you sure you want to use a non-IR camera for face unlock?",
                       "Understood",
                       function() {
+                        root.pendingRequireIrEnableNotice = false
                         root.runAction("set-require-ir", "false")
                       },
                       function() {
@@ -632,16 +648,8 @@ Panel {
                       "Cancel"
                     )
                   } else {
+                    root.pendingRequireIrEnableNotice = true
                     root.runAction("set-require-ir", "true")
-                    if (!root.status.hasIrCamera) {
-                      root.askConfirmation(
-                        "Require IR camera is now enabled.\n\nPlease note that no infrared (IR) camera was detected on this system, so face unlock will not be possible until a compatible IR camera is connected.",
-                        "OK",
-                        function() {},
-                        function() {},
-                        "Dismiss"
-                      )
-                    }
                   }
                 }
               }

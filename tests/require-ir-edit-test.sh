@@ -314,4 +314,47 @@ check "dir sync fails in commit + recovery: backup preserved on disk" "1" "$back
 check "dir sync fails in commit + recovery: backup path reported" "yes" "$(grep -q 'Error: rollback failed.*backup retained at' <<<"$err_out" && echo yes || echo no)"
 rm -rf "$TMP/etc_facelock"/.config.toml.stage.*
 
+# 20. Dotted security.require_ir and security.abort_if_ssh round-trip cleanly.
+printf 'security.require_ir = false\nsecurity.abort_if_ssh = true\n' >"$cfg"
+run true
+check "dotted policy -> true: exit 0" "0" "$rc"
+check "dotted policy -> true: get_require_ir reads true" "true" "$(FACELOCK_CONFIG_OVERRIDE="$cfg" get_require_ir)"
+check "dotted policy -> true: abort_if_ssh preserved" "True" "$(python3 -c 'import tomllib, sys; print(tomllib.loads(open(sys.argv[1]).read())["security"]["abort_if_ssh"])' "$cfg")"
+run false
+check "dotted policy -> false: exit 0" "0" "$rc"
+check "dotted policy -> false: get_require_ir reads false" "false" "$(FACELOCK_CONFIG_OVERRIDE="$cfg" get_require_ir)"
+
+# 21. Dotted security.abort_if_ssh without require_ir -> set false succeeds.
+printf 'security.abort_if_ssh = true\n' >"$cfg"
+run false
+check "dotted security without require_ir -> false: exit 0" "0" "$rc"
+check "dotted security without require_ir -> false: get_require_ir reads false" "false" "$(FACELOCK_CONFIG_OVERRIDE="$cfg" get_require_ir)"
+check "dotted security without require_ir -> false: abort_if_ssh preserved" "True" "$(python3 -c 'import tomllib, sys; print(tomllib.loads(open(sys.argv[1]).read())["security"]["abort_if_ssh"])' "$cfg")"
+
+# 22. Inline security table round-trip cleanly.
+printf 'security = { require_ir = false, abort_if_ssh = true }\n' >"$cfg"
+run true
+check "inline security -> true: exit 0" "0" "$rc"
+check "inline security -> true: get_require_ir reads true" "true" "$(FACELOCK_CONFIG_OVERRIDE="$cfg" get_require_ir)"
+check "inline security -> true: abort_if_ssh preserved" "True" "$(python3 -c 'import tomllib, sys; print(tomllib.loads(open(sys.argv[1]).read())["security"]["abort_if_ssh"])' "$cfg")"
+
+# 23. Quoted ["security"] header and multiline-string decoy work accurately.
+printf '["security"]\nrequire_ir = false\nabort_if_ssh = true\n' >"$cfg"
+run true
+check "quoted header -> true: exit 0" "0" "$rc"
+check "quoted header -> true: get_require_ir reads true" "true" "$(FACELOCK_CONFIG_OVERRIDE="$cfg" get_require_ir)"
+
+printf 'note = """\n[security]\nrequire_ir = false\n"""\n' >"$cfg"
+run false
+check "multiline decoy -> false: exit 0" "0" "$rc"
+check "multiline decoy -> false: get_require_ir reads false" "false" "$(FACELOCK_CONFIG_OVERRIDE="$cfg" get_require_ir)"
+check "multiline decoy -> false: note string intact" "yes" "$(python3 -c 'import tomllib, sys; d = tomllib.loads(open(sys.argv[1]).read()); print("yes" if "[security]\nrequire_ir = false" in d["note"] else "no")' "$cfg")"
+
+# 24. Non-table security value is refused cleanly.
+printf 'security = "bad"\n' >"$cfg"
+before=$(sha256sum "$cfg")
+run false
+check "non-table security: non-zero exit" "nonzero" "$([[ $rc -ne 0 ]] && echo nonzero || echo zero)"
+check "non-table security: file unchanged" "$before" "$(sha256sum "$cfg")"
+
 exit $((fail > 0))
