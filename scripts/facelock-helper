@@ -749,6 +749,12 @@ def sync_dir(d):
     finally:
         os.close(dfd)
 
+def live_matches_staged(live, expected_bytes, expected_sig):
+    if live is None or live[0] != expected_bytes:
+        return False
+    st_dev, st_ino, st_mtime_ns, _st_ctime_ns, st_size, st_mode, st_uid, st_gid, acl = live[1]
+    return (st_dev, st_ino, st_mtime_ns, st_size, st_mode, st_uid, st_gid, acl) == expected_sig
+
 def write_verified(stage_dir, name, data, mode, uid, gid, acl):
     path = os.path.join(stage_dir, name)
     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -769,7 +775,8 @@ def write_verified(stage_dir, name, data, mode, uid, gid, acl):
             raise RuntimeError("staged ownership verification failed")
         if stat.S_IMODE(st.st_mode) != mode:
             raise RuntimeError("staged mode verification failed")
-        if get_access_acl(fd) != acl:
+        verified_acl = get_access_acl(fd)
+        if verified_acl != acl:
             raise RuntimeError("staged access ACL verification failed")
 
         os.lseek(fd, 0, os.SEEK_SET)
@@ -781,9 +788,20 @@ def write_verified(stage_dir, name, data, mode, uid, gid, acl):
             chunks.append(chunk)
         if b"".join(chunks) != data:
             raise RuntimeError("staged byte verification failed")
+
+        staged_sig = (
+            st.st_dev,
+            st.st_ino,
+            st.st_mtime_ns,
+            st.st_size,
+            st.st_mode,
+            st.st_uid,
+            st.st_gid,
+            verified_acl,
+        )
     finally:
         os.close(fd)
-    return path
+    return path, staged_sig
 
 lock_path = os.path.join(cfg_dir, ".config.toml.lock")
 lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -863,8 +881,8 @@ try:
     keep_backup = False
     try:
         if orig is not None:
-            backup_path = write_verified(stage_dir, "backup.toml", orig_bytes, orig_mode, orig_uid, orig_gid, orig_acl)
-        stage_path = write_verified(stage_dir, "next.toml", new_bytes, orig_mode, orig_uid, orig_gid, orig_acl)
+            backup_path, _backup_sig = write_verified(stage_dir, "backup.toml", orig_bytes, orig_mode, orig_uid, orig_gid, orig_acl)
+        stage_path, staged_sig = write_verified(stage_dir, "next.toml", new_bytes, orig_mode, orig_uid, orig_gid, orig_acl)
 
         if orig is None:
             try:
@@ -887,11 +905,6 @@ try:
 
         sync_dir(cfg_dir)
 
-        committed = read_live(cfg)
-        if committed is None or committed[0] != new_bytes:
-            sys.stderr.write("Error: committed %s changed unexpectedly before daemon restart.\n" % (cfg,))
-            sys.exit(1)
-
         try:
             r1 = subprocess.run(["systemctl", "restart", service])
             r2 = subprocess.run(["systemctl", "is-active", "--quiet", service]) if r1.returncode == 0 else None
@@ -907,7 +920,7 @@ try:
                 live = read_live(cfg)
             except SystemExit:
                 live = None
-            if live is None or live[0] != committed[0] or live[1] != committed[1]:
+            if not live_matches_staged(live, new_bytes, staged_sig):
                 sys.stderr.write("Error: %s changed after commit; skipping rollback to preserve newer administrator edit.\n" % (cfg,))
                 sys.exit(1)
             try:

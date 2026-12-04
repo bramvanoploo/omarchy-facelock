@@ -38,6 +38,26 @@ case "$1" in
     if [[ -n "${STUB_ADMIN_CHMOD_DURING_RESTART:-}" ]]; then
       chmod "$STUB_ADMIN_CHMOD_DURING_RESTART" "$TEST_ETC_FACELOCK/config.toml"
     fi
+    if [[ -n "${STUB_ADMIN_REPLACE_SAME_BYTES:-}" ]]; then
+      tmp_rep="$TEST_ETC_FACELOCK/.admin_rep.tmp"
+      cp "$TEST_ETC_FACELOCK/config.toml" "$tmp_rep"
+      chmod 0644 "$tmp_rep"
+      mv -T "$tmp_rep" "$TEST_ETC_FACELOCK/config.toml"
+    fi
+    if [[ -n "${STUB_ADMIN_ACL_DURING_RESTART:-}" ]]; then
+      python3 -c '
+import os, struct, sys
+p = sys.argv[1]
+acl = struct.pack("<I", 2) + b"".join([
+    struct.pack("<HHI", 0x01, 6, 0xFFFFFFFF),
+    struct.pack("<HHI", 0x02, 4, 65534),
+    struct.pack("<HHI", 0x04, 4, 0xFFFFFFFF),
+    struct.pack("<HHI", 0x10, 4, 0xFFFFFFFF),
+    struct.pack("<HHI", 0x20, 0, 0xFFFFFFFF),
+])
+os.setxattr(p, "system.posix_acl_access", acl)
+' "$TEST_ETC_FACELOCK/config.toml"
+    fi
     exit "${STUB_RESTART_RC:-0}"
     ;;
   is-active)
@@ -221,6 +241,39 @@ if [[ "$acl_supported" == "yes" ]]; then
   check "ACL preserved on rollback: mode 640" "640" "$(stat -c '%a' "$cfg")"
   check "ACL preserved on rollback: xattr identical" "$acl_before" "$acl_rollback"
   check "ACL preserved on rollback: content restored" "yes" "$(grep -qE '^require_ir = false$' "$cfg" && echo yes || echo no)"
+
+  # 15. ACL-only change after commit skips rollback and preserves newer ACL.
+  printf '[security]\nrequire_ir = true\n' >"$cfg"
+  chmod 0644 "$cfg"
+  ( export STUB_RESTART_RC=1 STUB_ADMIN_ACL_DURING_RESTART=1
+    do_set_require_ir false ) >/dev/null 2>&1
+  rc=$?
+  acl_after_edit=$(python3 -c 'import errno, os, sys
+try:
+    print(len(os.getxattr(sys.argv[1], "system.posix_acl_access")))
+except OSError as e:
+    print("none" if e.errno == errno.ENODATA else "err")' "$cfg")
+  check "rollback skipped on ACL-only edit: non-zero exit" "nonzero" "$([[ $rc -ne 0 ]] && echo nonzero || echo zero)"
+  check "rollback skipped on ACL-only edit: newer ACL kept" "44" "$acl_after_edit"
+  check "rollback skipped on ACL-only edit: committed bytes kept" "yes" "$(grep -qE '^require_ir = false$' "$cfg" && echo yes || echo no)"
 fi
+
+# 16. Fresh config + permission-only edit during restart preserves file (not unlinked).
+rm -f "$cfg"
+( export STUB_RESTART_RC=1 STUB_ADMIN_CHMOD_DURING_RESTART=0640
+  do_set_require_ir false ) >/dev/null 2>&1
+rc=$?
+check "fresh config + chmod during restart: non-zero exit" "nonzero" "$([[ $rc -ne 0 ]] && echo nonzero || echo zero)"
+check "fresh config + chmod during restart: file kept" "present" "$([[ -f "$cfg" ]] && echo present || echo absent)"
+check "fresh config + chmod during restart: mode 640 preserved" "640" "$(stat -c '%a' "$cfg")"
+
+# 17. Replaced inode with identical bytes+mode during restart skips rollback.
+printf '[security]\nrequire_ir = true\n' >"$cfg"
+chmod 0644 "$cfg"
+( export STUB_RESTART_RC=1 STUB_ADMIN_REPLACE_SAME_BYTES=1
+  do_set_require_ir false ) >/dev/null 2>&1
+rc=$?
+check "rollback skipped on same-bytes inode replacement: non-zero exit" "nonzero" "$([[ $rc -ne 0 ]] && echo nonzero || echo zero)"
+check "rollback skipped on same-bytes inode replacement: newer inode kept" "yes" "$(grep -qE '^require_ir = false$' "$cfg" && echo yes || echo no)"
 
 exit $((fail > 0))
