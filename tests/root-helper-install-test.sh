@@ -13,6 +13,9 @@ SRC_SET_IR="$HERE/scripts/facelock-set-ir"
 SRC_SUMS="$HERE/scripts/root-helpers.sha256"
 
 fail=0
+# The CI runner has no git identity; the fixture commits and tags, so supply one.
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com
+export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
 check() { # desc expected actual
   if [[ "$2" == "$3" ]]; then
     echo "ok   - $1"
