@@ -37,7 +37,7 @@ mkdir -p "$HOME/.config/omarchy"
 # never leak in even when a stub is removed mid-test.
 mkdir -p "$T/minbin"
 for c in bash env awk sed grep cat rm mv ln touch chmod mkdir rmdir mktemp \
-         tee sha256sum stat sleep timeout setsid cut basename dirname realpath jq head wc; do
+         tee sha256sum stat sleep timeout setsid cut basename dirname realpath jq head wc python3; do
   src=$(command -v "$c") || { printf 'missing coreutil: %s\n' "$c" >&2; exit 1; }
   ln -s "$src" "$T/minbin/$c"
 done
@@ -329,12 +329,15 @@ FACELOCK_CONFIG_OVERRIDE=$T/fresh.toml run do-set-require-ir false
 check "do-set-require-ir: creates config without abort_if_ssh" \
   bash -c "grep -q 'require_ir = false' '$T/fresh.toml' && ! grep -q 'abort_if_ssh' '$T/fresh.toml'"
 
-# Missing root-owned helper falls back to terminal install + run (never pkexec bash -c)
+# Missing root-owned helper: refuse and point at verified setup (never install
+# or run a helper from the user-writable checkout, never pkexec).
 : > "$TERMS"
 : > "$CALLS"
-FACELOCK_SET_IR_HELPER="$T/missing-set-ir" run set-require-ir false; sleep 0.4
-check "set-require-ir: missing helper uses terminal install" grep -q "install -D -o root -g root -m 0755" "$TERMS"
+FACELOCK_SET_IR_HELPER="$T/missing-set-ir" run set-require-ir false; rc=$?; sleep 0.4
+check "set-require-ir: missing helper exits non-zero" test "$rc" -ne 0
+check "set-require-ir: missing helper does not install from checkout" bash -c "! grep -q 'install -D -o root' '$TERMS'"
 check "set-require-ir: missing helper does not invoke pkexec" bash -c "! grep -q '^pkexec ' '$CALLS'"
+check "set-require-ir: missing helper points at Setup" grep -qi 'setup' "$TERMS"
 
 # ---------- install lock face PAM ----------
 rm -f "$FACELOCK_PAM_DIR/omarchy-lock-face"
