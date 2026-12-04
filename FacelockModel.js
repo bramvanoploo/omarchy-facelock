@@ -85,7 +85,7 @@ function evaluateEnableConfirmation(parsed, pending, baselineToken) {
     parsed.requireIrEnableToken !== baselineToken &&
     (!parsed.requireIrKnown || parsed.requireIr)
   ) {
-    return { clearPending: true, announce: true }
+    return { clearPending: true, announce: Boolean(parsed.daemonRunning) }
   }
   return { clearPending: false, announce: false }
 }

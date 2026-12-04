@@ -454,6 +454,12 @@ out=$(run status)
 check "enable state: successful privileged write + daemon restart sets ok token" \
   jq -e '.requireIr == true and .requireIrEnableState == "ok" and (.requireIrEnableToken | length) > 0' <<<"$out"
 
+ACTIVE_RC=1 run do-set-require-ir true >/dev/null 2>&1
+check "enable state: unchanged config with stopped daemon exits nonzero" test $? -ne 0
+out=$(run status)
+check "enable state: unchanged config with stopped daemon marks failed (not ok)" \
+  jq -e '.requireIrEnableState == "failed" and .requireIrEnableToken == ""' <<<"$out"
+
 run do-set-require-ir false >/dev/null 2>&1
 out=$(run status)
 check "enable state: disabling IR clears prior ok token" \

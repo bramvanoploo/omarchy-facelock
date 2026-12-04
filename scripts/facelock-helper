@@ -1045,6 +1045,14 @@ try:
 
     new_bytes = newtext.encode("utf-8")
     if orig is not None and new_bytes == orig_bytes:
+        try:
+            r_act = subprocess.run(["systemctl", "is-active", "--quiet", service])
+            if r_act.returncode != 0:
+                sys.stderr.write("Error: %s is not active; refusing to confirm policy.\n" % (service,))
+                sys.exit(1)
+        except OSError as sub_err:
+            sys.stderr.write("Error: could not invoke systemctl (%s).\n" % (sub_err,))
+            sys.exit(1)
         sys.exit(0)
 
     # Keep both backup and staged files inside a private 0700 directory so

@@ -96,11 +96,17 @@ Item {
             compare(ev3.clearPending, false)
             compare(ev3.announce, false)
 
-            // Fresh ok token after daemon restart succeeds announces confirmation.
-            let done = Model.parseStatus('{"requireIr":true,"requireIrEnableState":"ok","requireIrEnableToken":"newtok"}')
-            let ev4 = Model.evaluateEnableConfirmation(done, true, "oldtok")
+            // Fresh ok token while daemon is stopped clears pending without announcing.
+            let stopped = Model.parseStatus('{"requireIr":true,"daemonRunning":false,"requireIrEnableState":"ok","requireIrEnableToken":"newtok"}')
+            let ev4 = Model.evaluateEnableConfirmation(stopped, true, "oldtok")
             compare(ev4.clearPending, true)
-            compare(ev4.announce, true)
+            compare(ev4.announce, false)
+
+            // Fresh ok token after daemon restart succeeds and daemon is running announces confirmation.
+            let done = Model.parseStatus('{"requireIr":true,"daemonRunning":true,"requireIrEnableState":"ok","requireIrEnableToken":"newtok"}')
+            let ev5 = Model.evaluateEnableConfirmation(done, true, "oldtok")
+            compare(ev5.clearPending, true)
+            compare(ev5.announce, true)
         }
     }
 }
