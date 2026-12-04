@@ -14,6 +14,8 @@ function emptyStatus() {
     hyprlockInstalled: false,
     requireIr: true,
     requireIrKnown: true,
+    requireIrEnableState: "idle",
+    requireIrEnableToken: "",
     hasIrCamera: false,
     lockExplorerInstalled: false,
     lockExplorerEnabled: false,
@@ -57,6 +59,8 @@ function parseStatus(raw) {
       base.requireIr = true
       base.requireIrKnown = true
     }
+    base.requireIrEnableState = parsed.requireIrEnableState ? String(parsed.requireIrEnableState) : "idle"
+    base.requireIrEnableToken = parsed.requireIrEnableToken ? String(parsed.requireIrEnableToken) : ""
     base.hasIrCamera = parsed.hasIrCamera !== undefined ? Boolean(parsed.hasIrCamera) : false
     base.lockExplorerInstalled = Boolean(parsed.lockExplorerInstalled)
     base.lockExplorerEnabled = Boolean(parsed.lockExplorerEnabled)
@@ -66,6 +70,24 @@ function parseStatus(raw) {
   } catch (e) {
     return null
   }
+}
+
+function evaluateEnableConfirmation(parsed, pending, baselineToken) {
+  if (!pending || !parsed) {
+    return { clearPending: false, announce: false }
+  }
+  if (parsed.requireIrEnableState === "failed") {
+    return { clearPending: true, announce: false }
+  }
+  if (
+    parsed.requireIrEnableState === "ok" &&
+    parsed.requireIrEnableToken !== "" &&
+    parsed.requireIrEnableToken !== baselineToken &&
+    (!parsed.requireIrKnown || parsed.requireIr)
+  ) {
+    return { clearPending: true, announce: true }
+  }
+  return { clearPending: false, announce: false }
 }
 
 function barIcon() {

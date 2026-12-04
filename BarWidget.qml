@@ -23,6 +23,7 @@ Panel {
   property int activeTab: 0
   property bool lockPamPromptShownThisOpen: false
   property bool pendingRequireIrEnableNotice: false
+  property string pendingRequireIrBaselineToken: ""
 
   readonly property string pluginDir: Qt.resolvedUrl(".").toString().replace(/^file:\/\//, "").replace(/\/$/, "")
   readonly property string helper: pluginDir + "/scripts/facelock-helper"
@@ -62,9 +63,11 @@ Panel {
     var parsed = Model.parseStatus(raw)
     if (parsed) {
       status = parsed
-      if (pendingRequireIrEnableNotice && parsed.requireIrKnown && parsed.requireIr) {
+      var confirmEval = Model.evaluateEnableConfirmation(parsed, pendingRequireIrEnableNotice, pendingRequireIrBaselineToken)
+      if (confirmEval.clearPending) {
         pendingRequireIrEnableNotice = false
-        if (opened && !parsed.hasIrCamera && !confirmOpen) {
+        pendingRequireIrBaselineToken = ""
+        if (confirmEval.announce && opened && !parsed.hasIrCamera && !confirmOpen) {
           askConfirmation(
             "Require IR camera is now enabled.\n\nPlease note that no infrared (IR) camera was detected on this system, so face unlock will not be possible until a compatible IR camera is connected.",
             "OK",
@@ -155,6 +158,7 @@ Panel {
     } else {
       activeTab = 0
       pendingRequireIrEnableNotice = false
+      pendingRequireIrBaselineToken = ""
       if (!confirmOpen) {
         handleCanceled()
       }
@@ -620,6 +624,7 @@ Panel {
                       "The current require_ir policy in /etc/facelock/config.toml cannot be read without administrator privileges.\n\nDo you want to require an IR camera (enable require_ir)?",
                       "Enable IR",
                       function() {
+                        root.pendingRequireIrBaselineToken = root.status.requireIrEnableToken || ""
                         root.pendingRequireIrEnableNotice = true
                         root.runAction("set-require-ir", "true")
                       },
@@ -632,6 +637,7 @@ Panel {
                       "Understood",
                       function() {
                         root.pendingRequireIrEnableNotice = false
+                        root.pendingRequireIrBaselineToken = ""
                         root.runAction("set-require-ir", "false")
                       },
                       function() {
@@ -648,6 +654,7 @@ Panel {
                       "Cancel"
                     )
                   } else {
+                    root.pendingRequireIrBaselineToken = root.status.requireIrEnableToken || ""
                     root.pendingRequireIrEnableNotice = true
                     root.runAction("set-require-ir", "true")
                   }

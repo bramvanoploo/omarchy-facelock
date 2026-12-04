@@ -432,7 +432,32 @@ notice_idx = qml.index("Require IR camera is now enabled.")
 apply_idx = qml.index("function applyStatus(")
 refresh_idx = qml.index("function refresh(")
 assert apply_idx < notice_idx < refresh_idx, "enable notice must live inside applyStatus"
+assert "evaluateEnableConfirmation" in qml, "BarWidget must gate enable notice on completion state"
 ' "$HERE/../BarWidget.qml"
+
+# ---------- enable confirmation state tied to completion ----------
+printf '[security]\nrequire_ir = false\n' > "$FACELOCK_CONFIG_OVERRIDE"
+rm -f "$FACELOCK_STATE_DIR/require_ir_enable_state"
+: > "$TERMS"
+run set-require-ir true; sleep 0.4
+out=$(run status)
+check "enable state: set-require-ir true marks state pending before terminal completes" \
+  jq -e '.requireIrEnableState == "pending" and .requireIrEnableToken == ""' <<<"$out"
+
+ACTIVE_RC=1 run do-set-require-ir true >/dev/null 2>&1
+out=$(run status)
+check "enable state: failed daemon restart marks state failed (not ok)" \
+  jq -e '.requireIrEnableState == "failed" and .requireIrEnableToken == ""' <<<"$out"
+
+ACTIVE_RC=0 run do-set-require-ir true >/dev/null 2>&1
+out=$(run status)
+check "enable state: successful privileged write + daemon restart sets ok token" \
+  jq -e '.requireIr == true and .requireIrEnableState == "ok" and (.requireIrEnableToken | length) > 0' <<<"$out"
+
+run do-set-require-ir false >/dev/null 2>&1
+out=$(run status)
+check "enable state: disabling IR clears prior ok token" \
+  jq -e '.requireIr == false and .requireIrEnableState == "idle" and .requireIrEnableToken == ""' <<<"$out"
 
 # ---------- install lock face PAM ----------
 rm -f "$FACELOCK_PAM_DIR/omarchy-lock-face"

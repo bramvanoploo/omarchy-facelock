@@ -107,6 +107,7 @@ else:
 STATE_DIR="${FACELOCK_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/facelock}"
 DISMISS_PAM_FILE="$STATE_DIR/dismiss_lock_explorer_pam"
 IR_CACHE_FILE="$STATE_DIR/ir_camera_cache"
+REQUIRE_IR_STATE_FILE="$STATE_DIR/require_ir_enable_state"
 
 is_lock_explorer_installed() {
   local sys_plugin_dir
@@ -269,6 +270,18 @@ cmd_status() {
     fi
   fi
 
+  local require_ir_enable_state="idle" require_ir_enable_token=""
+  if [[ -r "$REQUIRE_IR_STATE_FILE" ]]; then
+    local raw_ir_state
+    raw_ir_state=$(head -n 1 "$REQUIRE_IR_STATE_FILE" 2>/dev/null || true)
+    if [[ "$raw_ir_state" == "pending" || "$raw_ir_state" == "failed" ]]; then
+      require_ir_enable_state="$raw_ir_state"
+    elif [[ "$raw_ir_state" =~ ^ok:([a-zA-Z0-9_-]+)$ ]]; then
+      require_ir_enable_state="ok"
+      require_ir_enable_token="${BASH_REMATCH[1]}"
+    fi
+  fi
+
   cat <<EOF
 {
   "installed": $installed,
@@ -282,6 +295,8 @@ cmd_status() {
   "hyprlockIntegrated": $hyprlock_integrated,
   "hyprlockInstalled": $hyprlock_installed,
   "requireIr": $require_ir,
+  "requireIrEnableState": "$require_ir_enable_state",
+  "requireIrEnableToken": "$require_ir_enable_token",
   "hasIrCamera": $has_ir,
   "lockExplorerInstalled": $lock_explorer_installed,
   "lockExplorerEnabled": $lock_explorer_enabled,
@@ -569,7 +584,7 @@ do_uninstall() {
   "${sudo_cmd[@]}" rmdir /etc/omarchy-facelock 2>/dev/null || true
 
   # 8. Clean up user state
-  rm -f "$DISMISS_PAM_FILE" "$IR_CACHE_FILE" 2>/dev/null || true
+  rm -f "$DISMISS_PAM_FILE" "$IR_CACHE_FILE" "$REQUIRE_IR_STATE_FILE" 2>/dev/null || true
 
   echo ""
   echo "✓ Facelock uninstalled successfully."
@@ -702,12 +717,29 @@ do_set_require_ir() {
     sudo_cmd=(sudo)
   fi
 
+  if [[ "$new_val" == "true" ]]; then
+    mkdir -p "$STATE_DIR" 2>/dev/null || true
+    printf 'pending\n' >"$REQUIRE_IR_STATE_FILE" 2>/dev/null || true
+  else
+    rm -f "$REQUIRE_IR_STATE_FILE" 2>/dev/null || true
+  fi
+
+  local _ir_done=0
+  _cleanup_ir_state() {
+    if [[ "$new_val" == "true" && $_ir_done -eq 0 ]]; then
+      mkdir -p "$STATE_DIR" 2>/dev/null || true
+      printf 'failed\n' >"$REQUIRE_IR_STATE_FILE" 2>/dev/null || true
+    fi
+  }
+  trap _cleanup_ir_state INT TERM HUP
+
   # Read, validate, stage privately inside root-owned /etc/facelock, preserve
   # access metadata (mode, owner, group, POSIX access ACL), check for
   # concurrent content or metadata edits, atomically commit, and
   # restart+verify the daemon inside one privileged step. Any restart/is-active
   # failure rolls back only if the live file still matches the exact revision
   # this invocation wrote.
+  local py_rc=0
   "${sudo_cmd[@]}" python3 -c '
 import copy, datetime, errno, fcntl, math, os, re, shutil, stat, subprocess, sys, tempfile, tomllib
 
@@ -1115,7 +1147,25 @@ try:
             shutil.rmtree(stage_dir, ignore_errors=True)
 finally:
     os.close(lock_fd)
-' "$new_val"
+' "$new_val" || py_rc=$?
+
+  trap - INT TERM HUP
+  if (( py_rc == 0 )); then
+    _ir_done=1
+    if [[ "$new_val" == "true" ]]; then
+      local confirm_token
+      confirm_token=$(python3 -c 'import secrets; print(secrets.token_hex(12))' 2>/dev/null || printf '%s-%s' "$(date +%s)" "$$")
+      mkdir -p "$STATE_DIR" 2>/dev/null || true
+      printf 'ok:%s\n' "$confirm_token" >"$REQUIRE_IR_STATE_FILE" 2>/dev/null || true
+    fi
+    return 0
+  fi
+
+  if [[ "$new_val" == "true" ]]; then
+    mkdir -p "$STATE_DIR" 2>/dev/null || true
+    printf 'failed\n' >"$REQUIRE_IR_STATE_FILE" 2>/dev/null || true
+  fi
+  return "$py_rc"
 }
 
 has_ir_camera() {
@@ -1298,6 +1348,12 @@ cmd_set_require_ir() {
   # terminal where the user authenticates with sudo. Read, TOML validation,
   # staging, atomic commit, daemon restart, and rollback all happen under
   # privilege against the fixed /etc/facelock/config.toml path.
+  if [[ "$new_val" == "true" ]]; then
+    mkdir -p "$STATE_DIR" 2>/dev/null || true
+    printf 'pending\n' >"$REQUIRE_IR_STATE_FILE" 2>/dev/null || true
+  else
+    rm -f "$REQUIRE_IR_STATE_FILE" 2>/dev/null || true
+  fi
   local escaped_helper
   printf -v escaped_helper '%q' "$HELPER_PATH"
   launch_terminal "bash $escaped_helper do-set-require-ir $new_val"
