@@ -46,6 +46,7 @@ done
 export CALLS=$T/calls TERMS=$T/terms
 : > "$CALLS"
 : > "$TERMS"
+export TEST_DAEMON_ACTIVE_FILE=$T/daemon_active
 export TEST_PKG_REMOVED_FILE=$T/removed_pkgs
 export TEST_PAM_DIR=$T/pam
 export TEST_DATA_DIR=$T/data
@@ -90,7 +91,17 @@ stub systemctl <<'EOF'
 #!/usr/bin/env bash
 echo "systemctl $*" >> "$CALLS"
 case "$*" in
-  is-active*)  exit "${ACTIVE_RC:-3}" ;;
+  "enable --now "*)
+    [[ -n "${STUB_ENABLE_FAIL:-}" ]] && exit 1
+    if [[ -z "${STUB_ENABLE_STAYS_INACTIVE:-}" && -n "${TEST_DAEMON_ACTIVE_FILE:-}" ]]; then
+      echo 0 > "$TEST_DAEMON_ACTIVE_FILE"
+    fi
+    exit 0 ;;
+  is-active*)
+    if [[ -n "${TEST_DAEMON_ACTIVE_FILE:-}" && -f "$TEST_DAEMON_ACTIVE_FILE" ]]; then
+      exit "$(cat "$TEST_DAEMON_ACTIVE_FILE")"
+    fi
+    exit "${ACTIVE_RC:-3}" ;;
   is-enabled*) exit "${ENABLED_RC:-3}" ;;
   *) exit 0 ;;
 esac
@@ -488,11 +499,21 @@ check "install-lock-face-pam: symlink target refused" test $? -ne 0
 check "install-lock-face-pam: symlink untouched" test -L "$FACELOCK_PAM_DIR/omarchy-lock-face"
 rm "$FACELOCK_PAM_DIR/omarchy-lock-face"
 
+rm -f "$TEST_DAEMON_ACTIVE_FILE"
+ACTIVE_RC=3 STUB_ENABLE_FAIL=1 run do-install-lock-face-pam 2>/dev/null
+check "install-lock-face-pam: enable failure exits nonzero" test $? -ne 0
+check "install-lock-face-pam: enable failure does not publish PAM file" test ! -e "$FACELOCK_PAM_DIR/omarchy-lock-face"
+
+ACTIVE_RC=3 STUB_ENABLE_STAYS_INACTIVE=1 run do-install-lock-face-pam 2>/dev/null
+check "install-lock-face-pam: inactive after enable exits nonzero" test $? -ne 0
+check "install-lock-face-pam: inactive after enable does not publish PAM file" test ! -e "$FACELOCK_PAM_DIR/omarchy-lock-face"
+
 ACTIVE_RC=3 run do-install-lock-face-pam
 check "install-lock-face-pam: writes PAM file" \
   bash -c "grep -q pam_facelock.so '$FACELOCK_PAM_DIR/omarchy-lock-face' && grep -q pam_deny.so '$FACELOCK_PAM_DIR/omarchy-lock-face'"
 check "install-lock-face-pam: enables daemon when inactive" \
   grep -q 'systemctl enable --now facelock-daemon.service' "$CALLS"
+rm -f "$TEST_DAEMON_ACTIVE_FILE"
 
 run do-remove-lock-face-pam
 check "remove-lock-face-pam: deletes file" test ! -e "$FACELOCK_PAM_DIR/omarchy-lock-face"
@@ -569,6 +590,7 @@ touch "$TEST_PAM_DIR/omarchy-lock-face"
 PAM_REMOVE_FAIL=1 run do-uninstall 2>&1 | grep -q "Refusing to uninstall"
 check "do-uninstall: PAM removal failure blocks package removal" test $? -eq 0
 check "do-uninstall: no pacman -Rns after PAM failure" bash -c "! grep -q 'pacman -Rns' '$CALLS'"
+check "do-uninstall: daemon kept running after PAM failure" bash -c "! grep -q 'systemctl disable --now' '$CALLS'"
 
 # Failure gate: pacman -Rns failure or package still installed -> aborts, keeps enrollments, never reports success.
 mkdir -p "$TEST_DATA_DIR/enrolled"

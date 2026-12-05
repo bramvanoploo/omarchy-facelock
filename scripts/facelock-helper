@@ -399,14 +399,26 @@ do_install_lock_face_pam() {
     sudo_cmd=(sudo)
   fi
 
-  # Perform all checks and atomic replacement under privilege against the
-  # hardcoded production path inside root-restricted /etc/pam.d.
+  # Verify/start the daemon BEFORE publishing /etc/pam.d/omarchy-lock-face so
+  # Lock Screen Explorer never points at an unavailable authentication service.
   if "${sudo_cmd[@]}" bash -c '
     set -eo pipefail
     target="/etc/pam.d/omarchy-lock-face"
     if [[ -L "$target" || -d "$target" ]]; then
       echo "Error: Destination $target is a symlink or directory. Refusing to write." >&2
       exit 1
+    fi
+    echo "Checking facelock-daemon.service..."
+    if ! systemctl is-active --quiet facelock-daemon.service 2>/dev/null; then
+      echo "facelock-daemon.service is not running. Starting and enabling service..."
+      systemctl enable --now facelock-daemon.service
+      if ! systemctl is-active --quiet facelock-daemon.service 2>/dev/null; then
+        echo "Error: facelock-daemon.service is not active after enable --now." >&2
+        exit 1
+      fi
+      echo "✓ Started and enabled facelock-daemon.service."
+    else
+      echo "✓ facelock-daemon.service is already running."
     fi
     stage_file=$(mktemp -p /etc/pam.d .omarchy-lock-face.tmp.XXXXXX)
     trap '\''rm -f "$stage_file"'\'' EXIT INT TERM
@@ -423,15 +435,6 @@ EOF
   '; then
     echo ""
     echo "✓ Successfully installed /etc/pam.d/omarchy-lock-face"
-    echo ""
-    echo "Checking facelock-daemon.service..."
-    if ! systemctl is-active --quiet facelock-daemon.service 2>/dev/null; then
-      echo "facelock-daemon.service is not running. Starting and enabling service..."
-      "${sudo_cmd[@]}" systemctl enable --now facelock-daemon.service
-      echo "✓ Started and enabled facelock-daemon.service."
-    else
-      echo "✓ facelock-daemon.service is already running."
-    fi
     echo ""
     echo "Face unlock is now supported with the Lock Screen Explorer plugin."
     sleep 2
@@ -505,25 +508,8 @@ do_uninstall() {
     sudo_cmd=(sudo)
   fi
 
-  # 1. Disable hyprlock if configured
-  if command -v facelock >/dev/null 2>&1; then
-    if facelock hyprlock status 2>/dev/null | grep -iq "enabled"; then
-      echo "Disabling Facelock in Hyprlock..."
-      "${sudo_cmd[@]}" facelock hyprlock disable 2>/dev/null || true
-    fi
-  fi
-
-  # 2. Stop and disable daemon if active
-  if systemctl is-active --quiet facelock-daemon.service 2>/dev/null || systemctl is-enabled --quiet facelock-daemon.service 2>/dev/null; then
-    echo "Stopping and disabling facelock daemon..."
-    "${sudo_cmd[@]}" systemctl disable --now facelock-daemon.service 2>/dev/null || true
-  elif systemctl is-active --quiet facelock 2>/dev/null || systemctl is-enabled --quiet facelock 2>/dev/null; then
-    echo "Stopping and disabling facelock daemon..."
-    "${sudo_cmd[@]}" systemctl disable --now facelock 2>/dev/null || true
-  fi
-
-  # 3. Remove Facelock from PAM service files (fixed production paths inside
-  # the privileged block; never reads caller-overridable directories).
+  # 1. Remove Facelock from PAM service files first while the daemon stays
+  # running; if PAM cleanup fails, remaining PAM configs keep a live service.
   local pam_failed=0
   echo "Removing Facelock PAM configuration..."
   if ! "${sudo_cmd[@]}" bash -c '
@@ -557,6 +543,23 @@ do_uninstall() {
     return 1
   fi
   echo "✓ Facelock removed from PAM service files."
+
+  # 2. Disable hyprlock if configured
+  if command -v facelock >/dev/null 2>&1; then
+    if facelock hyprlock status 2>/dev/null | grep -iq "enabled"; then
+      echo "Disabling Facelock in Hyprlock..."
+      "${sudo_cmd[@]}" facelock hyprlock disable 2>/dev/null || true
+    fi
+  fi
+
+  # 3. Stop and disable daemon now that PAM references are gone
+  if systemctl is-active --quiet facelock-daemon.service 2>/dev/null || systemctl is-enabled --quiet facelock-daemon.service 2>/dev/null; then
+    echo "Stopping and disabling facelock daemon..."
+    "${sudo_cmd[@]}" systemctl disable --now facelock-daemon.service 2>/dev/null || true
+  elif systemctl is-active --quiet facelock 2>/dev/null || systemctl is-enabled --quiet facelock 2>/dev/null; then
+    echo "Stopping and disabling facelock daemon..."
+    "${sudo_cmd[@]}" systemctl disable --now facelock 2>/dev/null || true
+  fi
 
   # 4. Uninstall facelock package and verify removal
   echo ""
