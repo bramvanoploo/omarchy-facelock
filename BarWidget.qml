@@ -783,11 +783,15 @@ Panel {
                 width: parent.width
                 text: "Uninstall Facelock"
                 iconText: "󰆴"
-                tooltipText: "Uninstall Facelock"
+                tooltipText: "Uninstall Facelock package"
                 bordered: true
                 accent: Commons.Color.urgent
                 onClicked: {
-                  root.askConfirmation("Are you sure you want to uninstall Facelock?", "Uninstall", function() { root.runAction("uninstall") })
+                  root.askConfirmation(
+                    "Uninstall the Facelock package and remove its PAM configuration?\n\nSystem-wide biometric enrollments in /var/lib/facelock will be kept unless you also confirm deleting them separately in the terminal.",
+                    "Uninstall Package",
+                    function() { root.runAction("uninstall") }
+                  )
                 }
               }
             }

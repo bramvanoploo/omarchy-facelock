@@ -46,6 +46,7 @@ done
 export CALLS=$T/calls TERMS=$T/terms
 : > "$CALLS"
 : > "$TERMS"
+export TEST_PKG_REMOVED_FILE=$T/removed_pkgs
 export TEST_PAM_DIR=$T/pam
 export TEST_DATA_DIR=$T/data
 export TEST_ETC_FACELOCK=$T/etc_facelock
@@ -98,9 +99,23 @@ EOF
 stub pacman <<'EOF'
 #!/usr/bin/env bash
 echo "pacman $*" >> "$CALLS"
+removed_file="${TEST_PKG_REMOVED_FILE:-}"
+if [[ "$1" == "-Rns" ]]; then
+  [[ -n "${PACMAN_REMOVE_FAIL:-}" ]] && exit 1
+  if [[ -z "${PACMAN_REMOVE_STAYS_INSTALLED:-}" && -n "$removed_file" ]]; then
+    for a in "$@"; do
+      [[ "$a" == -* ]] && continue
+      echo "$a" >> "$removed_file"
+    done
+  fi
+  exit 0
+fi
 found=0
 for a in "$@"; do
   [[ "$a" == -* ]] && continue
+  if [[ -n "$removed_file" && -f "$removed_file" ]] && grep -qx "$a" "$removed_file" 2>/dev/null; then
+    continue
+  fi
   [[ " ${PKG_LIST:-} " == *" $a "* ]] && { echo "$a 1.0.0-1"; found=1; }
 done
 exit $((1 - found))
@@ -550,24 +565,64 @@ printf 'auth sufficient pam_facelock.so\n' > "$TEST_PAM_DIR/login"
 printf 'auth sufficient pam_facelock.so\n' > "$TEST_PAM_DIR/hibernate"
 touch "$TEST_PAM_DIR/omarchy-lock-face"
 : > "$CALLS"
+: > "$TEST_PKG_REMOVED_FILE"
 PAM_REMOVE_FAIL=1 run do-uninstall 2>&1 | grep -q "Refusing to uninstall"
 check "do-uninstall: PAM removal failure blocks package removal" test $? -eq 0
 check "do-uninstall: no pacman -Rns after PAM failure" bash -c "! grep -q 'pacman -Rns' '$CALLS'"
 
-# Success path.
-: > "$CALLS"
+# Failure gate: pacman -Rns failure or package still installed -> aborts, keeps enrollments, never reports success.
 mkdir -p "$TEST_DATA_DIR/enrolled"
-touch "$TEST_DATA_DIR/facelock.db" "$FACELOCK_STATE_DIR/ir_camera_cache" "$FACELOCK_STATE_DIR/dismiss_lock_explorer_pam"
-out=$(run do-uninstall)
-check "do-uninstall: succeeds when PAM cleans up" test $? -eq 0
+touch "$TEST_DATA_DIR/facelock.db"
+: > "$CALLS"
+: > "$TEST_PKG_REMOVED_FILE"
+out=$(PACMAN_REMOVE_FAIL=1 GUM_EXIT=0 run do-uninstall 2>&1)
+check "do-uninstall: pacman failure exits nonzero" test $? -ne 0
+check "do-uninstall: pacman failure never claims success" bash -c "! grep -q 'uninstalled successfully' <<<\"\$1\"" _ "$out"
+check "do-uninstall: pacman failure preserves enrollment data" bash -c "test -d '$TEST_DATA_DIR/enrolled' && test -f '$TEST_DATA_DIR/facelock.db'"
+
+: > "$TEST_PKG_REMOVED_FILE"
+out=$(PACMAN_REMOVE_STAYS_INSTALLED=1 GUM_EXIT=0 run do-uninstall 2>&1)
+check "do-uninstall: package still installed after pacman -Rns exits nonzero" test $? -ne 0
+check "do-uninstall: incomplete removal never claims success" bash -c "! grep -q 'uninstalled successfully' <<<\"\$1\"" _ "$out"
+
+# Separate prompt declined (GUM_EXIT=1) -> package uninstalled, enrollment data preserved.
+: > "$CALLS"
+: > "$TEST_PKG_REMOVED_FILE"
+touch "$TEST_PAM_DIR/omarchy-lock-face"
+printf 'auth sufficient pam_facelock.so\n' > "$TEST_PAM_DIR/login"
+out=$(GUM_EXIT=1 run do-uninstall)
+check "do-uninstall (keep data): succeeds" test $? -eq 0
+check "do-uninstall (keep data): asks separately via gum confirm" grep -q 'gum confirm .*system-wide biometric enrollments' "$CALLS"
+check "do-uninstall (keep data): uninstalls package" grep -q 'pacman -Rns --noconfirm facelock-bin' "$CALLS"
+check "do-uninstall (keep data): preserves enrollment data" bash -c "test -d '$TEST_DATA_DIR/enrolled' && test -f '$TEST_DATA_DIR/facelock.db'"
+
+# Enrollment deletion failure -> exits nonzero and never reports success.
+: > "$TEST_PKG_REMOVED_FILE"
+chmod 555 "$TEST_DATA_DIR"
+out=$(GUM_EXIT=0 run do-uninstall 2>&1)
+rc=$?
+chmod 755 "$TEST_DATA_DIR"
+check "do-uninstall: enrollment deletion failure exits nonzero" test "$rc" -ne 0
+check "do-uninstall: enrollment deletion failure never claims data removed" bash -c "! grep -q 'Enrolled faces data removed' <<<\"\$1\"" _ "$out"
+check "do-uninstall: enrollment deletion failure never claims uninstall success" bash -c "! grep -q 'uninstalled successfully' <<<\"\$1\"" _ "$out"
+
+# Success path with separate enrollment deletion confirmed (GUM_EXIT=0).
+: > "$CALLS"
+: > "$TEST_PKG_REMOVED_FILE"
+printf 'auth sufficient pam_facelock.so\n' > "$TEST_PAM_DIR/login"
+printf 'auth sufficient pam_facelock.so\n' > "$TEST_PAM_DIR/hibernate"
+touch "$TEST_PAM_DIR/omarchy-lock-face"
+touch "$FACELOCK_STATE_DIR/ir_camera_cache" "$FACELOCK_STATE_DIR/dismiss_lock_explorer_pam" "$FACELOCK_STATE_DIR/require_ir_enable_state"
+out=$(GUM_EXIT=0 run do-uninstall)
+check "do-uninstall: succeeds when PAM cleans up and deletion confirmed" test $? -eq 0
 check "do-uninstall: removes omarchy-lock-face PAM file" test ! -e "$TEST_PAM_DIR/omarchy-lock-face"
 check "do-uninstall: pam remove per referencing service" \
   bash -c "grep -q 'facelock pam remove --service login' '$CALLS' && grep -q 'facelock pam remove --service hibernate' '$CALLS'"
-check "do-uninstall: clears models, disables hyprlock + daemon" \
-  bash -c "grep -q 'facelock clear' '$CALLS' && grep -q 'facelock hyprlock disable' '$CALLS' && grep -q 'systemctl disable --now facelock-daemon.service' '$CALLS'"
+check "do-uninstall: disables hyprlock + daemon" \
+  bash -c "grep -q 'facelock hyprlock disable' '$CALLS' && grep -q 'systemctl disable --now facelock-daemon.service' '$CALLS'"
 check "do-uninstall: pacman -Rns the found package" grep -q 'pacman -Rns --noconfirm facelock-bin' "$CALLS"
-check "do-uninstall: wipes data dir and user state" \
-  bash -c "test ! -d '$TEST_DATA_DIR/enrolled' && test ! -f '$TEST_DATA_DIR/facelock.db' && test ! -f '$FACELOCK_STATE_DIR/ir_camera_cache' && test ! -f '$FACELOCK_STATE_DIR/dismiss_lock_explorer_pam'"
+check "do-uninstall: wipes data dir and user state when confirmed" \
+  bash -c "test ! -d '$TEST_DATA_DIR/enrolled' && test ! -f '$TEST_DATA_DIR/facelock.db' && test ! -f '$FACELOCK_STATE_DIR/ir_camera_cache' && test ! -f '$FACELOCK_STATE_DIR/dismiss_lock_explorer_pam' && test ! -f '$FACELOCK_STATE_DIR/require_ir_enable_state'"
 
 # ---------- runtime override isolation for privileged operations ----------
 mkdir -p "$T/evil_pam" "$T/evil_data/enrolled" "$T/evil_etc"
@@ -579,8 +634,9 @@ FACELOCK_PAM_DIR="$T/evil_pam" FACELOCK_DATA_DIR="$T/evil_data" FACELOCK_CONFIG_
   run do-remove-lock-face-pam >/dev/null 2>&1
 FACELOCK_PAM_DIR="$T/evil_pam" FACELOCK_DATA_DIR="$T/evil_data" FACELOCK_CONFIG_OVERRIDE="$T/evil_etc/config.toml" \
   run do-set-require-ir false >/dev/null 2>&1
+: > "$TEST_PKG_REMOVED_FILE"
 FACELOCK_PAM_DIR="$T/evil_pam" FACELOCK_DATA_DIR="$T/evil_data" FACELOCK_CONFIG_OVERRIDE="$T/evil_etc/config.toml" \
-  run do-uninstall >/dev/null 2>&1
+  run do-uninstall --purge-data >/dev/null 2>&1
 check "override isolation: evil PAM file untouched" test -f "$T/evil_pam/omarchy-lock-face"
 check "override isolation: evil data dir untouched" bash -c "test -d '$T/evil_data/enrolled' && test -f '$T/evil_data/facelock.db'"
 check "override isolation: evil config untouched" test "$(sha256sum "$T/evil_etc/config.toml")" = "$evil_cfg_before"

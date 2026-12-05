@@ -79,24 +79,56 @@ if [[ -n "${SIMULATE_ADMIN_EDIT_DURING_SUDO:-}" ]]; then
   printf '%s' "$SIMULATE_ADMIN_EDIT_DURING_SUDO" > "$TEST_ETC_FACELOCK/config.toml"
 fi
 exec python3 -c '
-import errno, os, stat, sys
+import ctypes, errno, os, stat, sys
 etc_dir = os.environ["TEST_ETC_FACELOCK"]
 args = [a.replace("/etc/facelock", etc_dir) for a in sys.argv[1:]]
+cmd = args
+if len(cmd) >= 3 and cmd[0] == "env" and cmd[1] == "-C":
+    os.chdir(cmd[2])
+    cmd = cmd[3:]
 fail_spec = os.environ.get("STUB_FAIL_DIR_FSYNC_CALLS", "")
-if fail_spec and args[0] == "python3" and len(args) >= 3 and args[1] == "-c":
-    fail_calls = {int(x) for x in fail_spec.split(",") if x}
-    dir_sync_count = [0]
-    orig_fsync = os.fsync
-    def wrapped_fsync(fd):
-        if stat.S_ISDIR(os.fstat(fd).st_mode):
-            dir_sync_count[0] += 1
-            if dir_sync_count[0] in fail_calls:
-                raise OSError(errno.EIO, "simulated directory fsync failure")
-        return orig_fsync(fd)
-    os.fsync = wrapped_fsync
-    sys.argv = ["-c"] + args[3:]
-    exec(compile(args[2], "<sudo-stub>", "exec"), {"__name__": "__main__"})
-    sys.exit(0)
+race_spec = os.environ.get("STUB_RACE_BEFORE_RENAMEAT2_CALL", "")
+if (fail_spec or race_spec) and cmd[0] == "python3":
+    idx = 1
+    while idx < len(cmd) and cmd[idx].startswith("-") and cmd[idx] != "-c":
+        idx += 1
+    if idx + 1 < len(cmd) and cmd[idx] == "-c":
+        if fail_spec:
+            fail_calls = {int(x) for x in fail_spec.split(",") if x}
+            dir_sync_count = [0]
+            orig_fsync = os.fsync
+            def wrapped_fsync(fd):
+                if stat.S_ISDIR(os.fstat(fd).st_mode):
+                    dir_sync_count[0] += 1
+                    if dir_sync_count[0] in fail_calls:
+                        raise OSError(errno.EIO, "simulated directory fsync failure")
+                return orig_fsync(fd)
+            os.fsync = wrapped_fsync
+        if race_spec:
+            target_call = int(race_spec)
+            race_count = [0]
+            race_content = os.environ.get("STUB_RACE_CONTENT", "")
+            race_chmod = os.environ.get("STUB_RACE_CHMOD", "")
+            orig_cdll = ctypes.CDLL
+            class WrappedLib:
+                def __init__(self, inner):
+                    self._inner = inner
+                def __getattr__(self, name):
+                    return getattr(self._inner, name)
+                def renameat2(self, sfd, src, dfd, dst, flags):
+                    race_count[0] += 1
+                    if race_count[0] == target_call:
+                        cfg_p = os.path.join(etc_dir, "config.toml")
+                        if race_content:
+                            with open(cfg_p, "w") as rf:
+                                rf.write(race_content)
+                        if race_chmod:
+                            os.chmod(cfg_p, int(race_chmod, 8))
+                    return self._inner.renameat2(sfd, src, dfd, dst, flags)
+            ctypes.CDLL = lambda *a, **kw: WrappedLib(orig_cdll(*a, **kw))
+        sys.argv = ["-c"] + cmd[idx + 2:]
+        exec(compile(cmd[idx + 1], "<sudo-stub>", "exec"), {"__name__": "__main__"})
+        sys.exit(0)
 os.execvp(args[0], args)
 ' "$@"
 STUB
@@ -356,5 +388,51 @@ before=$(sha256sum "$cfg")
 run false
 check "non-table security: non-zero exit" "nonzero" "$([[ $rc -ne 0 ]] && echo nonzero || echo zero)"
 check "non-table security: file unchanged" "$before" "$(sha256sum "$cfg")"
+
+# 25. Isolated Python interpreter (-I) and trusted cwd (/) ignore poisoned imports in launch cwd/PYTHONPATH.
+mkdir -p "$TMP/poison_cwd"
+printf 'raise RuntimeError("POISONED IMPORT!")\n' >"$TMP/poison_cwd/tomllib.py"
+printf '[security]\nrequire_ir = true\n' >"$cfg"
+(
+  cd "$TMP/poison_cwd" || exit 1
+  export PYTHONPATH="$TMP/poison_cwd"
+  FACELOCK_CONFIG_OVERRIDE="$cfg" get_require_ir >/dev/null && do_set_require_ir false >/dev/null
+) 2>"$TMP/poison_err.log"
+rc=$?
+check "isolated python: poisoned cwd/PYTHONPATH tomllib.py ignored (exit 0)" "0" "$rc"
+check "isolated python: no poisoned import error" "no" "$(grep -q 'POISONED IMPORT' "$TMP/poison_err.log" && echo yes || echo no)"
+check "isolated python: real update succeeded" "yes" "$(grep -qE '^require_ir = false$' "$cfg" && echo yes || echo no)"
+
+# 26. Concurrent admin edit right before RENAME_EXCHANGE on commit is preserved (not lost).
+printf '[security]\nrequire_ir = true\n' >"$cfg"
+( export STUB_RACE_BEFORE_RENAMEAT2_CALL=1
+  export STUB_RACE_CONTENT=$'[security]\nrequire_ir = true\n# micro-race admin edit\n'
+  do_set_require_ir false ) >/dev/null 2>&1
+rc=$?
+check "renameat2 commit race: non-zero exit" "nonzero" "$([[ $rc -ne 0 ]] && echo nonzero || echo zero)"
+check "renameat2 commit race: admin edit preserved" "yes" "$(grep -q '# micro-race admin edit' "$cfg" && echo yes || echo no)"
+
+# 27. Concurrent admin chmod right before RENAME_EXCHANGE on rollback is preserved.
+printf '[security]\nrequire_ir = true\n' >"$cfg"
+chmod 0644 "$cfg"
+( export STUB_RESTART_RC=1
+  export STUB_RACE_BEFORE_RENAMEAT2_CALL=2
+  export STUB_RACE_CHMOD=0640
+  do_set_require_ir false ) >/dev/null 2>&1
+rc=$?
+check "renameat2 rollback race (chmod): non-zero exit" "nonzero" "$([[ $rc -ne 0 ]] && echo nonzero || echo zero)"
+check "renameat2 rollback race (chmod): mode 640 preserved" "640" "$(stat -c '%a' "$cfg")"
+check "renameat2 rollback race (chmod): committed bytes kept" "yes" "$(grep -qE '^require_ir = false$' "$cfg" && echo yes || echo no)"
+
+# 28. Concurrent admin edit right before RENAME_NOREPLACE removal on fresh-file rollback is preserved.
+rm -f "$cfg"
+( export STUB_RESTART_RC=1
+  export STUB_RACE_BEFORE_RENAMEAT2_CALL=1
+  export STUB_RACE_CONTENT=$'[security]\nrequire_ir = false\n# fresh race edit\n'
+  do_set_require_ir false ) >/dev/null 2>&1
+rc=$?
+check "renameat2 fresh-file rollback race: non-zero exit" "nonzero" "$([[ $rc -ne 0 ]] && echo nonzero || echo zero)"
+check "renameat2 fresh-file rollback race: file kept" "present" "$([[ -f "$cfg" ]] && echo present || echo absent)"
+check "renameat2 fresh-file rollback race: admin edit preserved" "yes" "$(grep -q '# fresh race edit' "$cfg" && echo yes || echo no)"
 
 exit $((fail > 0))

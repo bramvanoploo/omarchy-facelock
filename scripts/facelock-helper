@@ -54,7 +54,7 @@ get_require_ir() {
   cfg_dir=$(dirname "$cfg")
   parent_dir=$(dirname "$cfg_dir")
   if [[ -f "$cfg" && -r "$cfg" ]]; then
-    python3 -c '
+    python3 -I -c '
 import sys, tomllib
 
 try:
@@ -486,6 +486,17 @@ cmd_remove_lock_face_pam() {
 }
 
 do_uninstall() {
+  local purge_mode="ask"
+  case "${1:-}" in
+    "") ;;
+    --purge-data) purge_mode="purge" ;;
+    --keep-data)  purge_mode="keep" ;;
+    *)
+      echo "Error: Unknown uninstall option: $1" >&2
+      return 1
+      ;;
+  esac
+
   echo "=== Uninstall Facelock ==="
   echo ""
 
@@ -494,20 +505,7 @@ do_uninstall() {
     sudo_cmd=(sudo)
   fi
 
-  # 1. Clear all enrolled face models before starting the uninstall
-  if command -v facelock >/dev/null 2>&1; then
-    echo "Clearing all enrolled face models..."
-    local target_user="${SUDO_USER:-${USER:-$(id -un)}}"
-    if [[ "$target_user" =~ ^[a-zA-Z0-9._-]+$ ]]; then
-      "${sudo_cmd[@]}" facelock clear -u "$target_user" -y 2>/dev/null || "${sudo_cmd[@]}" facelock clear -y 2>/dev/null || true
-    else
-      "${sudo_cmd[@]}" facelock clear -y 2>/dev/null || true
-    fi
-    echo "✓ Enrolled face models cleared."
-    echo ""
-  fi
-
-  # 2. Disable hyprlock if configured
+  # 1. Disable hyprlock if configured
   if command -v facelock >/dev/null 2>&1; then
     if facelock hyprlock status 2>/dev/null | grep -iq "enabled"; then
       echo "Disabling Facelock in Hyprlock..."
@@ -515,7 +513,7 @@ do_uninstall() {
     fi
   fi
 
-  # 3. Stop and disable daemon if active
+  # 2. Stop and disable daemon if active
   if systemctl is-active --quiet facelock-daemon.service 2>/dev/null || systemctl is-enabled --quiet facelock-daemon.service 2>/dev/null; then
     echo "Stopping and disabling facelock daemon..."
     "${sudo_cmd[@]}" systemctl disable --now facelock-daemon.service 2>/dev/null || true
@@ -524,7 +522,7 @@ do_uninstall() {
     "${sudo_cmd[@]}" systemctl disable --now facelock 2>/dev/null || true
   fi
 
-  # 4. Remove Facelock from PAM service files (fixed production paths inside
+  # 3. Remove Facelock from PAM service files (fixed production paths inside
   # the privileged block; never reads caller-overridable directories).
   local pam_failed=0
   echo "Removing Facelock PAM configuration..."
@@ -560,30 +558,82 @@ do_uninstall() {
   fi
   echo "✓ Facelock removed from PAM service files."
 
-  # 5. Uninstall facelock package
+  # 4. Uninstall facelock package and verify removal
   echo ""
-  echo "Uninstalling facelock-bin..."
+  local removed_pkg=""
   if pacman -Q facelock-bin >/dev/null 2>&1; then
-    "${sudo_cmd[@]}" pacman -Rns --noconfirm facelock-bin
+    removed_pkg="facelock-bin"
   elif pacman -Q facelock >/dev/null 2>&1; then
-    "${sudo_cmd[@]}" pacman -Rns --noconfirm facelock
+    removed_pkg="facelock"
   elif pacman -Q facelock-git >/dev/null 2>&1; then
-    "${sudo_cmd[@]}" pacman -Rns --noconfirm facelock-git
+    removed_pkg="facelock-git"
+  fi
+  if [[ -n "$removed_pkg" ]]; then
+    echo "Uninstalling $removed_pkg..."
+    if ! "${sudo_cmd[@]}" pacman -Rns --noconfirm "$removed_pkg" || pacman -Q "$removed_pkg" >/dev/null 2>&1; then
+      echo "Error: Failed to uninstall $removed_pkg." >&2
+      sleep 2
+      return 1
+    fi
+    echo "✓ Package $removed_pkg uninstalled."
   fi
 
-  # 6. Remove any remaining enrolled face data and database files
-  echo ""
-  echo "Removing any remaining enrolled face data..."
-  "${sudo_cmd[@]}" bash -c 'rm -rf /var/lib/facelock/enrolled /var/lib/facelock/facelock.db*' 2>/dev/null || true
-  echo "✓ Enrolled faces data removed."
+  # 5. Ask separately before deleting system-wide biometric enrollment data
+  local delete_enrollments=false
+  if [[ "$purge_mode" == "purge" ]]; then
+    delete_enrollments=true
+  elif [[ "$purge_mode" == "ask" ]]; then
+    echo ""
+    if command -v gum >/dev/null 2>&1; then
+      if gum confirm "Also delete all system-wide biometric enrollments in /var/lib/facelock?" \
+          --default=false \
+          --affirmative="Delete Enrollments" \
+          --negative="Keep Enrollments"; then
+        delete_enrollments=true
+      fi
+    else
+      local reply=""
+      read -r -p "Also delete all system-wide biometric enrollments in /var/lib/facelock? [y/N]: " reply || true
+      if [[ "$reply" =~ ^[Yy]$ ]]; then
+        delete_enrollments=true
+      fi
+    fi
+  fi
 
-  # 7. Remove root-owned IR helper if installed
+  if [[ "$delete_enrollments" == "true" ]]; then
+    echo ""
+    echo "Removing system-wide enrolled face data..."
+    if ! "${sudo_cmd[@]}" bash -c '
+      set -eo pipefail
+      shopt -s nullglob
+      rm -rf /var/lib/facelock/enrolled /var/lib/facelock/facelock.db*
+      if [[ -e /var/lib/facelock/enrolled || -L /var/lib/facelock/enrolled ]]; then
+        echo "Error: /var/lib/facelock/enrolled still exists after removal." >&2
+        exit 1
+      fi
+      leftovers=(/var/lib/facelock/facelock.db*)
+      if (( ${#leftovers[@]} > 0 )); then
+        echo "Error: /var/lib/facelock/facelock.db* still exists after removal." >&2
+        exit 1
+      fi
+    '; then
+      echo "Error: Failed to remove system-wide biometric enrollment data in /var/lib/facelock." >&2
+      sleep 2
+      return 1
+    fi
+    echo "✓ Enrolled faces data removed."
+  else
+    echo ""
+    echo "Notice: Preserved system-wide biometric enrollment data in /var/lib/facelock."
+  fi
+
+  # 6. Remove root-owned IR helper if installed
   # Leftovers from the self-installing root helper dropped in 1.2.2.
   "${sudo_cmd[@]}" rm -f /usr/local/libexec/omarchy-facelock-set-ir 2>/dev/null || true
   "${sudo_cmd[@]}" rm -f /etc/omarchy-facelock/root-helpers.sha256 2>/dev/null || true
   "${sudo_cmd[@]}" rmdir /etc/omarchy-facelock 2>/dev/null || true
 
-  # 8. Clean up user state
+  # 7. Clean up user state
   rm -f "$DISMISS_PAM_FILE" "$IR_CACHE_FILE" "$REQUIRE_IR_STATE_FILE" 2>/dev/null || true
 
   echo ""
@@ -592,9 +642,18 @@ do_uninstall() {
 }
 
 cmd_uninstall() {
+  local arg="${1:-}"
+  if [[ -n "$arg" && "$arg" != "--purge-data" && "$arg" != "--keep-data" ]]; then
+    echo "Error: Unknown uninstall option: $arg" >&2
+    return 1
+  fi
   local escaped_helper
   printf -v escaped_helper '%q' "$HELPER_PATH"
-  launch_terminal "bash $escaped_helper do-uninstall"
+  if [[ -n "$arg" ]]; then
+    launch_terminal "bash $escaped_helper do-uninstall $arg"
+  else
+    launch_terminal "bash $escaped_helper do-uninstall"
+  fi
 }
 
 do_edit_config() {
@@ -734,14 +793,23 @@ do_set_require_ir() {
   trap _cleanup_ir_state INT TERM HUP
 
   # Read, validate, stage privately inside root-owned /etc/facelock, preserve
-  # access metadata (mode, owner, group, POSIX access ACL), check for
-  # concurrent content or metadata edits, atomically commit, and
-  # restart+verify the daemon inside one privileged step. Any restart/is-active
-  # failure rolls back only if the live file still matches the exact revision
-  # this invocation wrote.
+  # access metadata (mode, owner, group, POSIX access ACL), atomically
+  # exchange/commit without clobbering concurrent edits, and restart+verify
+  # the daemon inside one isolated privileged interpreter running from /.
   local py_rc=0
-  "${sudo_cmd[@]}" python3 -c '
-import copy, datetime, errno, fcntl, math, os, re, shutil, stat, subprocess, sys, tempfile, tomllib
+  ( cd / && "${sudo_cmd[@]}" env -C / python3 -I -c '
+import copy, ctypes, datetime, errno, fcntl, math, os, re, shutil, stat, subprocess, sys, tempfile, tomllib
+
+_libc = ctypes.CDLL(None, use_errno=True)
+_AT_FDCWD = -100
+_RENAME_NOREPLACE = 1
+_RENAME_EXCHANGE = 2
+
+def renameat2_op(src, dst, flags):
+    rc = _libc.renameat2(_AT_FDCWD, os.fsencode(src), _AT_FDCWD, os.fsencode(dst), flags)
+    if rc != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), src, None, dst)
 
 new_val = sys.argv[1] if len(sys.argv) > 1 else ""
 if new_val not in ("true", "false"):
@@ -773,19 +841,17 @@ def get_access_acl(fd):
             return None
         raise
 
-def read_live(path):
+def try_read_live(path):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
         return None
-    except OSError as e:
-        sys.stderr.write("Error: cannot open %s (%s).\n" % (path, e))
-        sys.exit(1)
+    except OSError:
+        return "unreadable"
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            sys.stderr.write("Error: %s is not a regular file. Refusing to modify.\n" % (path,))
-            sys.exit(1)
+            return "nonregular"
         chunks = []
         while True:
             chunk = os.read(fd, 65536)
@@ -809,6 +875,13 @@ def read_live(path):
     finally:
         os.close(fd)
 
+def read_live(path):
+    res = try_read_live(path)
+    if res in ("unreadable", "nonregular"):
+        sys.stderr.write("Error: %s is not a readable regular file. Refusing to modify.\n" % (path,))
+        sys.exit(1)
+    return res
+
 def sync_dir(d):
     dfd = os.open(d, os.O_RDONLY)
     try:
@@ -817,7 +890,7 @@ def sync_dir(d):
         os.close(dfd)
 
 def live_matches_staged(live, expected_bytes, expected_sig):
-    if live is None or live[0] != expected_bytes:
+    if not isinstance(live, tuple) or live[0] != expected_bytes:
         return False
     st_dev, st_ino, st_mtime_ns, _st_ctime_ns, st_size, st_mode, st_uid, st_gid, acl = live[1]
     return (st_dev, st_ino, st_mtime_ns, st_size, st_mode, st_uid, st_gid, acl) == expected_sig
@@ -1086,8 +1159,26 @@ try:
             if cur[0] != orig_bytes or cur[1] != orig[1]:
                 sys.stderr.write("Error: %s was modified concurrently; refusing to overwrite.\n" % (cfg,))
                 sys.exit(5)
-            os.replace(stage_path, cfg)
+            try:
+                renameat2_op(stage_path, cfg, _RENAME_EXCHANGE)
+            except FileNotFoundError:
+                sys.stderr.write("Error: %s was removed concurrently; refusing to overwrite.\n" % (cfg,))
+                sys.exit(5)
+            swapped = try_read_live(stage_path)
+            orig_st_dev, orig_st_ino, orig_st_mtime_ns, _orig_st_ctime_ns, orig_st_size, orig_st_mode, orig_st_uid, orig_st_gid, orig_st_acl = orig[1]
+            orig_cmp_sig = (orig_st_dev, orig_st_ino, orig_st_mtime_ns, orig_st_size, orig_st_mode, orig_st_uid, orig_st_gid, orig_st_acl)
+            if not live_matches_staged(swapped, orig_bytes, orig_cmp_sig):
+                # An administrator modified/replaced cfg between read_live and RENAME_EXCHANGE;
+                # restore their exact entry if cfg still holds our staged inode.
+                if live_matches_staged(try_read_live(cfg), new_bytes, staged_sig):
+                    try:
+                        renameat2_op(stage_path, cfg, _RENAME_EXCHANGE)
+                    except OSError:
+                        pass
+                sys.stderr.write("Error: %s was modified concurrently; refusing to overwrite.\n" % (cfg,))
+                sys.exit(5)
             published = True
+            os.unlink(stage_path)
             stage_path = None
 
         commit_synced = False
@@ -1111,11 +1202,7 @@ try:
         if not restart_ok:
             if commit_synced:
                 sys.stderr.write("Error: %s failed to restart cleanly; checking whether %s can be rolled back.\n" % (service, cfg))
-            live = None
-            try:
-                live = read_live(cfg)
-            except SystemExit:
-                live = None
+            live = try_read_live(cfg)
             if not live_matches_staged(live, new_bytes, staged_sig):
                 if not commit_synced and backup_path is not None:
                     keep_backup = True
@@ -1125,12 +1212,50 @@ try:
                 completed = True
                 sys.exit(1)
             restore_path = None
+            remove_path = None
             try:
                 if orig is None:
-                    os.unlink(cfg)
+                    remove_path = os.path.join(stage_dir, "remove.toml")
+                    try:
+                        renameat2_op(cfg, remove_path, _RENAME_NOREPLACE)
+                    except FileNotFoundError:
+                        remove_path = None
+                    if remove_path is not None:
+                        moved = try_read_live(remove_path)
+                        if not live_matches_staged(moved, new_bytes, staged_sig):
+                            try:
+                                renameat2_op(remove_path, cfg, _RENAME_NOREPLACE)
+                                remove_path = None
+                            except OSError as put_err:
+                                keep_backup = True
+                                sys.stderr.write("Error: %s changed before removal (%s); preserved edit at %s.\n" % (cfg, put_err, remove_path))
+                                completed = True
+                                sys.exit(1)
+                            sys.stderr.write("Error: %s changed after commit; skipping rollback to preserve newer administrator edit.\n" % (cfg,))
+                            completed = True
+                            sys.exit(1)
+                        os.unlink(remove_path)
+                        remove_path = None
                 else:
-                    restore_path, _restore_sig = write_verified(stage_dir, "restore.toml", orig_bytes, orig_mode, orig_uid, orig_gid, orig_acl)
-                    os.replace(restore_path, cfg)
+                    restore_path, restore_sig = write_verified(stage_dir, "restore.toml", orig_bytes, orig_mode, orig_uid, orig_gid, orig_acl)
+                    try:
+                        renameat2_op(restore_path, cfg, _RENAME_EXCHANGE)
+                    except FileNotFoundError:
+                        keep_backup = True
+                        sys.stderr.write("Error: %s disappeared before rollback; backup retained at %s\n" % (cfg, backup_path))
+                        completed = True
+                        sys.exit(1)
+                    swapped_live = try_read_live(restore_path)
+                    if not live_matches_staged(swapped_live, new_bytes, staged_sig):
+                        if live_matches_staged(try_read_live(cfg), orig_bytes, restore_sig):
+                            try:
+                                renameat2_op(restore_path, cfg, _RENAME_EXCHANGE)
+                            except OSError:
+                                pass
+                        sys.stderr.write("Error: %s changed after commit; skipping rollback to preserve newer administrator edit.\n" % (cfg,))
+                        completed = True
+                        sys.exit(1)
+                    os.unlink(restore_path)
                     restore_path = None
                 sync_dir(cfg_dir)
                 if commit_synced:
@@ -1155,7 +1280,7 @@ try:
             shutil.rmtree(stage_dir, ignore_errors=True)
 finally:
     os.close(lock_fd)
-' "$new_val" || py_rc=$?
+' "$new_val" ) || py_rc=$?
 
   trap - INT TERM HUP
   if (( py_rc == 0 )); then
@@ -1463,10 +1588,12 @@ case "${1:-status}" in
     cmd_daemon_restart
     ;;
   uninstall)
-    cmd_uninstall
+    shift
+    cmd_uninstall "$@"
     ;;
   do-uninstall)
-    do_uninstall
+    shift
+    do_uninstall "$@"
     ;;
   install-lock-face-pam)
     cmd_install_lock_face_pam
